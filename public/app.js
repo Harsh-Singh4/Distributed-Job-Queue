@@ -14,8 +14,10 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 const labels = { queued: "Queued", running: "Encoding", succeeded: "Ready", failed: "Failed" };
 const priorityLabels = { low: "Low", normal: "Normal", high: "High" };
 let uploading = false;
+let submissionKey;
 
 form.addEventListener("change", () => {
+  submissionKey = undefined;
   fileName.textContent = fileInput.files[0]?.name ?? "Choose a file";
   submit.disabled = uploading || fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
 });
@@ -24,6 +26,7 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (uploading || fileInput.files.length !== 1) return;
 
+  submissionKey ??= crypto.randomUUID();
   const formData = new FormData(form);
   formData.set("heights", outputSizes.filter((input) => input.checked).map((input) => input.value).join(","));
   uploading = true;
@@ -33,13 +36,22 @@ form.addEventListener("submit", async (event) => {
   for (const input of outputSizes) input.disabled = true;
   setUploadMessage("Uploading and checking the video…");
   try {
-    const response = await fetch("/jobs", { method: "POST", body: formData });
+    const response = await fetch("/jobs", {
+      method: "POST",
+      headers: { "Idempotency-Key": submissionKey },
+      body: formData,
+    });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error ?? "Upload failed.");
+    submissionKey = undefined;
     form.reset();
     fileName.textContent = "Choose a file";
     const count = result.renditions?.length ?? 1;
-    setUploadMessage(count === 1 ? "Video queued." : count + " output sizes queued.");
+    if (response.headers.get("Idempotency-Replayed") === "true") {
+      setUploadMessage("This upload was already accepted. See its status below.");
+    } else {
+      setUploadMessage(count === 1 ? "Video queued." : count + " output sizes queued.");
+    }
   } catch (error) {
     setUploadMessage(error.message || "Upload failed.", true);
   } finally {

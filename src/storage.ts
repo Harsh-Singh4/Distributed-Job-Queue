@@ -36,6 +36,10 @@ export async function uploadObject(key: string, path: string, contentType: strin
   }
 }
 
+export async function deleteObject(key: string, signal: AbortSignal) {
+  await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal });
+}
+
 export async function readObject(key: string, signal?: AbortSignal, range?: string) {
   const result = await client.send(new GetObjectCommand({
     Bucket: bucket,
@@ -61,7 +65,7 @@ export async function removeUnreferencedSegments(prefix: string, referenced: Set
     }), { abortSignal: signal });
     for (const object of page.Contents ?? []) {
       if (object.Key && !referenced.has(object.Key)) {
-        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: object.Key }), { abortSignal: signal });
+        await deleteObject(object.Key, signal);
       }
     }
     continuation = page.NextContinuationToken;

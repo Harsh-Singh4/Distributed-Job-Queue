@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { config } from "./config.ts";
 
@@ -6,6 +8,12 @@ const exec = promisify(execFile);
 export const mediaInput = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm"];
 
 export class InvalidVideo extends Error {}
+
+export async function fileSha256(path: string, signal?: AbortSignal) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
+  return hash.digest("hex");
+}
 
 type VideoStream = {
   width: number;

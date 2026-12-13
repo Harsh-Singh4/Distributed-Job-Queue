@@ -65,10 +65,17 @@ async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[]
 
 export async function enqueueRenditions(
   uploadId: string, fileName: string, inputKey: string, heights: number[], plan: SegmentPlan | null,
-  priority: JobPriority = "normal",
+  priority: JobPriority = "normal", submission?: { key: string; fingerprint: string },
 ) {
+  // A conflicting key skips the entire insert. A separate lookup can then see the winner.
   const result = await queueQuery<Job>(
-    `INSERT INTO jobs (
+    `WITH registered AS (
+       INSERT INTO job_submissions (submission_key, request_fingerprint, upload_id)
+       SELECT $9::text, $10::text, $1::uuid WHERE $9::text IS NOT NULL
+       ON CONFLICT (submission_key) DO NOTHING
+       RETURNING upload_id
+     )
+     INSERT INTO jobs (
        id, upload_id, file_name, input_path, storage_backend, preset, created_at,
        target_height, run_kind, segment_plan, segment_total, priority
      )
@@ -76,12 +83,26 @@ export async function enqueueRenditions(
             clock_timestamp() + ord * interval '1 microsecond',
             height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8
      FROM unnest($4::uuid[], $5::int[]) WITH ORDINALITY AS renditions(id, height, ord)
+     WHERE $9::text IS NULL OR EXISTS (SELECT 1 FROM registered)
      RETURNING *`,
     [uploadId, fileName, inputKey, heights.map((_, i) => i === 0 ? uploadId : randomUUID()), heights,
-      plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan), priorities.indexOf(priority)],
+      plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan), priorities.indexOf(priority),
+      submission?.key ?? null, submission?.fingerprint ?? null],
   );
+  if (result.rows.length === 0) return [];
   const byHeight = new Map(result.rows.map((job) => [job.target_height, job]));
   return heights.map((height) => byHeight.get(height)!);
+}
+
+export async function findSubmission(key: string) {
+  const { rows } = await db.query<Job & { request_fingerprint: string }>(`
+    SELECT jobs.*, submission.request_fingerprint
+    FROM job_submissions AS submission
+    JOIN jobs ON jobs.upload_id = submission.upload_id
+    WHERE submission.submission_key = $1
+    ORDER BY jobs.target_height
+  `, [key]);
+  return rows.length > 0 ? { fingerprint: rows[0].request_fingerprint, jobs: rows } : undefined;
 }
 
 export async function enqueue(id: string, fileName: string, inputKey: string) {

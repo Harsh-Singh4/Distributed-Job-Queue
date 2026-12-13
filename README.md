@@ -138,3 +138,13 @@ The [queue metrics endpoint](http://127.0.0.1:3000/queue/metrics) reports the li
 3. Use `npm.cmd run test:priority` to test a lost publication reply and a temporary storage failure. The worker confirms the committed output pointer after a lost reply, and storage retries reuse saved segments.
 
 The live disconnect test disconnected one worker after the first checkpoint of a three-segment job. The replacement started with that checkpoint already saved and encoded the two remaining segments. PostgreSQL rejected the expired claim's late checkpoint.
+
+## Stage 6 — Retry an upload safely
+
+If the connection drops after you submit, click the upload button again with the same file and settings. The page reuses the submission key while that form stays open. A successful response or a change to the form starts a new submission.
+
+API clients can send a random `Idempotency-Key` header with `POST /jobs`. Reuse it for the same video, display filename, priority, and set of requested heights. A replay returns HTTP 202, the original job IDs with their current states, and `Idempotency-Replayed: true`. Reusing the key with different inputs returns HTTP 409. Requests without the header create a new upload on each submission.
+
+PostgreSQL stores the key, request fingerprint, and all rendition jobs in one transaction. A retry still sends the file to the API so it can verify the fingerprint. The local app has a shared key namespace because it has no user accounts. Run `npm.cmd run db:setup` before starting the updated API against an existing database.
+
+The live check sent the same short 1080p fixture twice with 360p selected. The previous release created two jobs. Stage 6 returned the same ID twice and created one job. Two simultaneous requests for 360p and 720p also returned the same pair of IDs. With PostgreSQL and storage running, `npm.cmd run test:submissions` checks concurrent insertion and rollback in an isolated schema.

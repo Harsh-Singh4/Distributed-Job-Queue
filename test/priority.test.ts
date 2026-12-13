@@ -7,7 +7,7 @@ import { withQueue } from "./queue-fixture.ts";
 test("FIFO priority, one overdue slot in ten claims, and recovery retain queue invariants", (context) => withQueue(async (queue) => {
   async function clearScenario() {
     // This is the temporary schema created by withQueue.
-    await queue.db.query("TRUNCATE job_segments, job_attempts, jobs; UPDATE queue_scheduler SET successful_claims = 0");
+    await queue.db.query("TRUNCATE job_submissions, job_segments, job_attempts, jobs; UPDATE queue_scheduler SET successful_claims = 0");
   }
 
   async function enqueue(priority: JobPriority, name: string) {

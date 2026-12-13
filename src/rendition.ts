@@ -1,16 +1,9 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { commitCheckpoint, readCheckpoints, retiredAttempts, type Claim } from "./db.ts";
+import { fileSha256 } from "./media.ts";
 import { assembleSegments, encodeSegment, InvalidSegment, segmentFilename } from "./segments.ts";
 import { downloadObject, removeUnreferencedSegments, uploadObject } from "./storage.ts";
-
-async function checksum(path: string, signal: AbortSignal) {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
-  return hash.digest("hex");
-}
 
 async function checkpointManifest(claim: Claim, signal: AbortSignal) {
   const retired = await retiredAttempts(claim.id);
@@ -43,7 +36,7 @@ export async function checkpointRendition(
   );
   for (let index = manifest.length; index < claim.segment_total; index++) {
     await encodeSegment(input, output, plan, claim.target_height, index, signal);
-    const sha256 = await checksum(output, signal);
+    const sha256 = await fileSha256(output, signal);
     const objectKey = "segments/" + claim.id + "/" + claim.lease_token + "/" + segmentFilename(index);
     await uploadObject(objectKey, output, "video/mp4", signal);
     signal.throwIfAborted();
@@ -72,7 +65,7 @@ export async function finalizeRendition(
   for (const checkpoint of manifest) {
     const path = join(directory, segmentFilename(checkpoint.segment_index));
     await downloadObject(checkpoint.object_key, path, signal);
-    if (await checksum(path, signal) !== checkpoint.sha256) {
+    if (await fileSha256(path, signal) !== checkpoint.sha256) {
       throw new InvalidSegment("A committed segment failed its checksum check.");
     }
   }

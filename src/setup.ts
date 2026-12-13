@@ -50,6 +50,12 @@ try {
       ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 2),
       ADD COLUMN IF NOT EXISTS first_claimed_at timestamptz;
 
+    CREATE TABLE IF NOT EXISTS job_submissions (
+      submission_key text PRIMARY KEY,
+      request_fingerprint text NOT NULL CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
+      upload_id uuid NOT NULL UNIQUE REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED
+    );
+
     CREATE TABLE IF NOT EXISTS job_segments (
       job_id uuid NOT NULL REFERENCES jobs(id),
       segment_index int NOT NULL CHECK (segment_index >= 0),
@@ -86,6 +92,8 @@ try {
     WHERE first_claimed_at IS NULL AND started_at IS NOT NULL;
 
     CREATE INDEX IF NOT EXISTS job_attempts_by_job ON job_attempts (job_id, started_at);
+    CREATE INDEX IF NOT EXISTS jobs_by_upload
+      ON jobs (upload_id, target_height) WHERE upload_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS jobs_queue_order
       ON jobs (created_at, id) WHERE state = 'queued';
     CREATE INDEX IF NOT EXISTS jobs_runnable_by_time
