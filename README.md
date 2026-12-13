@@ -145,7 +145,7 @@ If the connection drops after you submit, click the upload button again with the
 
 API clients can send a random `Idempotency-Key` header with `POST /jobs`. Reuse it for the same video, display filename, priority, and set of requested heights. A replay returns HTTP 202, the original job IDs with their current states, and `Idempotency-Replayed: true`. Reusing the key with different inputs returns HTTP 409. Requests without the header create a new upload on each submission.
 
-PostgreSQL stores the key, request fingerprint, and all rendition jobs in one transaction. A retry still sends the file to the API so it can verify the fingerprint. The local app has a shared key namespace because it has no user accounts. Run `npm.cmd run db:setup` before starting the updated API against an existing database.
+PostgreSQL stores the key, request fingerprint, and all rendition jobs in one transaction. A retry still sends the file to the API so it can verify the fingerprint. The API scopes new direct-upload idempotency keys to the authenticated account. Administrators can also replay their installation's legacy submissions. Run `npm.cmd run db:setup` before starting the updated API against an existing database.
 
 The live check sent the same short 1080p fixture twice with 360p selected. The previous release created two jobs. Stage 6 returned the same ID twice and created one job. Two simultaneous requests for 360p and 720p also returned the same pair of IDs. With PostgreSQL and storage running, `npm.cmd run test:submissions` checks concurrent insertion and rollback in an isolated schema.
 

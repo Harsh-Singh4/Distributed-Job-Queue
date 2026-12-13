@@ -174,7 +174,9 @@ test("two API processes share rate limits and enforce concurrent byte and job qu
     const own = await fetch(second + "/jobs/" + replay.body.id, { headers: { Cookie: jobClient } });
     assert.equal(own.status, 200);
     assert.equal((await own.json()).id, replay.body.id);
-    assert.equal((await submit(second, peer, randomUUID(), "360")).status, 202);
+    const peerSubmission = await submit(second, peer, winner === 0 ? firstToken : secondToken, "360");
+    assert.equal(peerSubmission.status, 202);
+    assert.notEqual(peerSubmission.body.id, replay.body.id);
     await queue.db.query("UPDATE jobs SET state = 'failed' WHERE id = $1", [replay.body.id]);
     assert.equal((await submit(first, jobClient, randomUUID(), "360")).status, 202);
     const retry = await fetch(second + "/jobs/" + replay.body.id + "/retry", { method: "POST", headers: { Cookie: jobClient } });
