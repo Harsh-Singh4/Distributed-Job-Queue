@@ -164,3 +164,15 @@ The live benchmark counted completed SeaweedFS GETs for the source file. Both ca
 | One worker, cache off | 4 | 376,040,076 |
 | One worker, cache on | 1 | 94,010,019 |
 | Two workers, cache on | 2 | 188,020,038 |
+
+### Resume a direct multipart upload
+
+The upload form sends 8 MiB parts straight to SeaweedFS with short-lived signed URLs. Keep the form open and click **Resume upload** after a connection drop, or use **Pause upload** to stop the current transfer. On resume the API asks SeaweedFS which parts are already saved. Selecting a different file, output size, or priority starts a new session.
+
+PostgreSQL records the session for 24 hours. The API checks the part numbers and sizes, completes the object, and reads it once to validate the media before queuing the renditions. A repeated completion returns the original job IDs. The API periodically cleans up expired uploads. The existing `POST /jobs` API remains available for clients that send the file in a single request.
+
+Run `npm.cmd run db:setup` before updating an existing installation. It also allows direct PUTs from the local app's loopback origins in the bucket's CORS configuration. If the browser uses a different SeaweedFS address from the server, set `S3_UPLOAD_ENDPOINT` to the browser-reachable address. The setup commands and default ports work on this workstation.
+
+For the demo, upload the 66-second 1080p fixture at 360p and 720p. Pause after a few parts, click **Resume upload**, and verify that the saved count is restored and both outputs appear once. In the live browser test I interrupted part 7 after six complete parts. The old upload path resent 94,010,019 bytes. The new path sent only parts 7 through 12, totaling 43,678,371 bytes on resume. FFprobe confirmed 66 seconds of H.264 video and AAC audio in both outputs.
+
+Run `node --import tsx --test test/multipart.test.ts` with PostgreSQL and SeaweedFS running to check signed part sizes, repeated completion, and expiry. The part lifecycle follows the [Amazon S3 multipart upload APIs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html).

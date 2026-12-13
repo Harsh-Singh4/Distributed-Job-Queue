@@ -111,7 +111,7 @@ async function processJob(claim: Claim, requestedAt: number, fingerprint: string
       if (claim.storage_backend === "s3") {
         stage = "downloading";
         if (sourceCache) {
-          input = await sourceCache.get(claim.input_path, downloaded, signal);
+          input = await sourceCache.get(claim.input_path, downloaded, signal, claim.input_sha256);
         } else {
           input = downloaded;
           await downloadObject(claim.input_path, input, signal);

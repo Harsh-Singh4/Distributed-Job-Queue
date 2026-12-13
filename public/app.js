@@ -1,9 +1,12 @@
+import { uploadVideo } from "./multipart.js";
+
 const form = document.querySelector("#upload-form");
 const fileInput = document.querySelector("#video");
 const fileName = document.querySelector("#file-name");
 const outputSizes = Array.from(form.querySelectorAll(".output-height"));
 const priority = document.querySelector("#priority");
 const submit = document.querySelector("#submit");
+const pauseUpload = document.querySelector("#pause-upload");
 const uploadMessage = document.querySelector("#upload-message");
 const queueError = document.querySelector("#queue-error");
 const queueCount = document.querySelector("#queue-count");
@@ -13,53 +16,61 @@ const template = document.querySelector("#job-template");
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const labels = { queued: "Queued", running: "Encoding", succeeded: "Ready", failed: "Failed" };
 const priorityLabels = { low: "Low", normal: "Normal", high: "High" };
-let uploading = false;
+let uploadController;
 let submissionKey;
 
+function updateUploadControls() {
+  const uploading = Boolean(uploadController);
+  submit.disabled = uploading || fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
+  submit.textContent = submissionKey && !uploading ? "Resume upload" : "Queue conversion";
+  pauseUpload.hidden = !uploading;
+  fileInput.disabled = uploading;
+  priority.disabled = uploading;
+  for (const input of outputSizes) input.disabled = uploading;
+}
+
 form.addEventListener("change", () => {
+  if (submissionKey) setUploadMessage("");
   submissionKey = undefined;
   fileName.textContent = fileInput.files[0]?.name ?? "Choose a file";
-  submit.disabled = uploading || fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
+  updateUploadControls();
 });
+
+pauseUpload.addEventListener("click", () => uploadController?.abort());
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (uploading || fileInput.files.length !== 1) return;
+  if (uploadController || fileInput.files.length !== 1) return;
 
+  const heights = outputSizes.filter((input) => input.checked).map((input) => input.value).join(",");
   submissionKey ??= crypto.randomUUID();
-  const formData = new FormData(form);
-  formData.set("heights", outputSizes.filter((input) => input.checked).map((input) => input.value).join(","));
-  uploading = true;
-  submit.disabled = true;
-  fileInput.disabled = true;
-  priority.disabled = true;
-  for (const input of outputSizes) input.disabled = true;
-  setUploadMessage("Uploading and checking the video…");
+  uploadController = new AbortController();
+  const { signal } = uploadController;
+  updateUploadControls();
+  setUploadMessage("Checking upload progress…");
   try {
-    const response = await fetch("/jobs", {
-      method: "POST",
-      headers: { "Idempotency-Key": submissionKey },
-      body: formData,
+    const result = await uploadVideo(submissionKey, fileInput.files[0], heights, priority.value, signal, (saved, total) => {
+      setUploadMessage(saved === total ? "Checking the video…" : saved + " of " + total + " parts uploaded.");
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error ?? "Upload failed.");
     submissionKey = undefined;
     form.reset();
     fileName.textContent = "Choose a file";
     const count = result.renditions?.length ?? 1;
-    if (response.headers.get("Idempotency-Replayed") === "true") {
-      setUploadMessage("This upload was already accepted. See its status below.");
-    } else {
-      setUploadMessage(count === 1 ? "Video queued." : count + " output sizes queued.");
-    }
+    setUploadMessage(count === 1 ? "Video queued." : count + " output sizes queued.");
   } catch (error) {
-    setUploadMessage(error.message || "Upload failed.", true);
+    if (signal.aborted) {
+      setUploadMessage("Upload paused. Resume to send the remaining parts.");
+    } else if (error.status === 410 || error.status === 422) {
+      submissionKey = undefined;
+      setUploadMessage(error.message, true);
+    } else {
+      setUploadMessage(error.message === "Failed to fetch"
+        ? "Connection interrupted. Resume to send the remaining parts."
+        : error.message || "Upload failed.", true);
+    }
   } finally {
-    uploading = false;
-    fileInput.disabled = false;
-    priority.disabled = false;
-    for (const input of outputSizes) input.disabled = false;
-    submit.disabled = fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
+    uploadController = undefined;
+    updateUploadControls();
   }
 });
 

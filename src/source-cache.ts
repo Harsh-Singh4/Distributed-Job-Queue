@@ -46,14 +46,14 @@ export async function openSourceCache(directory: string, maxBytes: number, downl
   }
 
   return {
-    async get(key: string, scratch: string, signal: AbortSignal) {
+    async get(key: string, scratch: string, signal: AbortSignal, expectedSha256?: string | null) {
       const previous = entries.get(key);
       if (previous) {
         const verified = await fileSha256(previous.path, signal).catch((error: unknown) => {
           signal.throwIfAborted();
           console.warn("Could not verify cached source " + key, error);
         });
-        if (verified === previous.sha256) {
+        if (verified === previous.sha256 && (expectedSha256 == null || verified === expectedSha256)) {
           entries.delete(key);
           entries.set(key, previous);
           console.log("Source cache hit for " + key);
@@ -64,10 +64,11 @@ export async function openSourceCache(directory: string, maxBytes: number, downl
 
       const transfer = await download(key, scratch, signal);
       const { size: bytes } = await stat(scratch);
-      if (transfer.length === undefined && transfer.sha256 === undefined) return scratch;
+      const expected = expectedSha256 ?? transfer.sha256;
+      if (transfer.length === undefined && expected === undefined) return scratch;
       const sha256 = await fileSha256(scratch, signal);
       if ((transfer.length !== undefined && bytes !== transfer.length)
-        || (transfer.sha256 !== undefined && sha256 !== transfer.sha256)) {
+        || (expected !== undefined && sha256 !== expected)) {
         throw new Error("Downloaded source failed its size or checksum check for " + key);
       }
       console.log("Downloaded source " + key + " (" + bytes + " bytes)");

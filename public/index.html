@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Video Queue</title>
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
   <main>
@@ -39,6 +39,7 @@
         </label>
         <div class="upload-actions">
           <button id="submit" type="submit" disabled>Queue conversion</button>
+          <button id="pause-upload" type="button" hidden>Pause upload</button>
           <p id="upload-message" role="status" aria-live="polite"></p>
         </div>
       </form>

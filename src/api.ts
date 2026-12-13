@@ -1,14 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler, type Response } from "express";
 import multer from "multer";
 import { config, prepareStorage } from "./config.ts";
 import { db, enqueueRenditions, findJob, findSubmission, priorities, publicJob, queueMetrics, recentJobs, retryJob, type Job } from "./db.ts";
-import { fileSha256, InvalidVideo, probeVideo } from "./media.ts";
-import { planSegments } from "./segments.ts";
-import { deleteObject, readObject, uploadObject } from "./storage.ts";
+import { parseOutputSettings, prepareVideo, uploadFileName } from "./intake.ts";
+import { fileSha256, InvalidVideo } from "./media.ts";
+import { deleteObject, downloadObject, readObject, uploadObject } from "./storage.ts";
+import {
+  assembleUpload, confirmedUploadParts, findUploadSession, multipartKey, multipartSubmissionKey, openMultipartUpload,
+  partCount, partSize, purgeExpiredUploads, registerUpload, rejectUpload, signPart, UploadProblem,
+} from "./upload-sessions.ts";
 
 await prepareStorage();
 const app = express();
@@ -20,10 +25,14 @@ const upload = multer({
   limits: { fileSize: config.maxUploadBytes, files: 1, fields: 2, fieldSize: 64 },
 });
 
-app.use("/jobs", (_request, response, next) => {
+app.use(["/jobs", "/uploads"], (_request, response, next) => {
   response.set("Cache-Control", "no-store");
   next();
 });
+
+function submissionFingerprint(sha256: string, fileName: string, heights: number[], priority: string) {
+  return createHash("sha256").update(JSON.stringify([sha256, fileName, heights, priority])).digest("hex");
+}
 
 function acceptedSubmission(response: Response, jobs: Job[]) {
   const renditions = jobs.map(publicJob);
@@ -52,21 +61,8 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
   const id = randomUUID();
   const inputKey = "inputs/" + id;
   try {
-    const field: unknown = request.body?.heights;
-    const requested = field === undefined ? ["720"] : typeof field === "string" ? field.split(",") : [];
-    if (requested.length === 0 || requested.length > 4 || requested.some((value) => !/^(360|480|720|1080)$/.test(value))) {
-      response.status(400).json({ error: "Choose at least one output height from 360p, 480p, 720p, and 1080p." });
-      return;
-    }
-
-    const priority = priorities.find((value) => value === (request.body?.priority ?? "normal"));
-    if (!priority) {
-      response.status(400).json({ error: "Choose High, Normal, or Low priority." });
-      return;
-    }
-
-    const requestedHeights = [...new Set(requested.map(Number))].sort((a, b) => a - b);
-    const fileName = file.originalname.trim().slice(0, 255) || "Uploaded video";
+    const { requestedHeights, priority } = parseOutputSettings(request.body?.heights, request.body?.priority);
+    const fileName = uploadFileName(file.originalname);
     const key = request.get("Idempotency-Key");
     if (key !== undefined && !/^[A-Za-z0-9._~-]{1,128}$/.test(key)) {
       response.status(400).json({ error: "Use an idempotency key of 1 to 128 letters, digits, dots, underscores, tildes, or hyphens." });
@@ -76,16 +72,11 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
     const sha256 = await fileSha256(file.path);
     let submission: { key: string; fingerprint: string } | undefined;
     if (key !== undefined) {
-      const fingerprint = createHash("sha256")
-        .update(JSON.stringify([sha256, fileName, requestedHeights, priority])).digest("hex");
-      submission = { key, fingerprint };
+      submission = { key, fingerprint: submissionFingerprint(sha256, fileName, requestedHeights, priority) };
       if (await replaySubmission(response, submission)) return;
     }
 
-    const source = await probeVideo(file.path);
-    const sourceHeight = Math.floor(source.displayHeight / 2) * 2;
-    const heights = [...new Set(requestedHeights.map((height) => Math.min(height, sourceHeight)))];
-    const plan = await planSegments(file.path, source);
+    const { heights, plan } = await prepareVideo(file.path, requestedHeights);
     await uploadObject(inputKey, file.path, "application/octet-stream", AbortSignal.timeout(120_000), { sha256 });
     const jobs = await enqueueRenditions(id, fileName, inputKey, heights, plan, priority, submission);
     if (submission && jobs.length === 0) {
@@ -100,6 +91,80 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
   } finally {
     await rm(file.path, { force: true }).catch((error: unknown) => {
       console.error("Could not clean up temporary upload", error);
+    });
+  }
+});
+
+app.param("uploadId", (_request, _response, next, value: string) => {
+  if (!idPattern.test(value)) {
+    next(new UploadProblem(404, "Upload session not found."));
+    return;
+  }
+  next();
+});
+
+app.put("/uploads/:uploadId", express.json({ limit: "4kb" }), async (request, response) => {
+  const id = request.params.uploadId;
+  const { fileName, bytes, heights, priority } = request.body ?? {};
+  if (typeof fileName !== "string" || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > config.maxUploadBytes) {
+    throw new UploadProblem(400, "Choose a video between 1 byte and 512 MiB.");
+  }
+  const settings = parseOutputSettings(heights, priority);
+  const session = await registerUpload(id, uploadFileName(fileName), bytes, settings.requestedHeights, settings.priority);
+  const existing = await findSubmission(multipartSubmissionKey(id));
+  const parts = existing ? null : await confirmedUploadParts(await openMultipartUpload(session));
+  const count = partCount(session);
+  const uploaded = parts === null
+    ? Array.from({ length: count }, (_, i) => i + 1)
+    : parts.map((part) => part.PartNumber);
+  response.json({ partSize, partCount: count, uploaded });
+});
+
+app.post("/uploads/:uploadId/parts/:part", async (request, response) => {
+  const session = await openMultipartUpload(await findUploadSession(request.params.uploadId));
+  response.json({ url: await signPart(session, Number(request.params.part)) });
+});
+
+app.post("/uploads/:uploadId/complete", async (request, response) => {
+  const id = request.params.uploadId;
+  const key = multipartSubmissionKey(id);
+  const previous = await findSubmission(key);
+  if (previous) {
+    response.set("Idempotency-Replayed", "true");
+    acceptedSubmission(response, previous.jobs);
+    return;
+  }
+
+  const session = await openMultipartUpload(await findUploadSession(id));
+  const inputKey = multipartKey(session);
+  await assembleUpload(session);
+  const work = await mkdtemp(join(config.paths.incoming, "multipart-"));
+  const path = join(work, "input");
+  try {
+    await downloadObject(inputKey, path, AbortSignal.timeout(120_000));
+    if ((await stat(path)).size !== session.byte_size) throw new Error("The assembled upload is incomplete.");
+    const sha256 = await fileSha256(path);
+    const { heights, plan } = await prepareVideo(path, session.heights);
+    const priority = priorities[session.priority];
+    const fingerprint = submissionFingerprint(sha256, session.file_name, session.heights, priority);
+    const jobs = await enqueueRenditions(
+      session.source_id, session.file_name, inputKey, heights, plan, priority, { key, fingerprint }, { id, sha256 },
+    );
+    if (jobs.length > 0) {
+      acceptedSubmission(response, jobs);
+    } else if (!(await replaySubmission(response, { key, fingerprint }))) {
+      throw new UploadProblem(410, "This upload is no longer active. Start a new upload.");
+    }
+  } catch (error) {
+    if (error instanceof InvalidVideo) {
+      await rejectUpload(session).catch((cleanupError: unknown) => {
+        console.warn("Could not discard rejected upload " + id, cleanupError);
+      });
+    }
+    throw error;
+  } finally {
+    await rm(work, { recursive: true, force: true }).catch((error: unknown) => {
+      console.error("Could not clean up multipart validation files", error);
     });
   }
 });
@@ -187,6 +252,18 @@ const handleError: ErrorRequestHandler = (error: unknown, _request, response, ne
     next(error);
     return;
   }
+  if (error instanceof UploadProblem) {
+    response.status(error.status).json({ error: error.message });
+    return;
+  }
+  if ((error as { type?: string }).type === "entity.parse.failed") {
+    response.status(400).json({ error: "The upload settings must be valid JSON." });
+    return;
+  }
+  if ((error as { type?: string }).type === "entity.too.large") {
+    response.status(413).json({ error: "The upload settings are too large." });
+    return;
+  }
   if (error instanceof InvalidVideo) {
     response.status(422).json({ error: error.message });
     return;
@@ -216,7 +293,12 @@ const server = app.listen(config.port, "127.0.0.1", () => {
   console.log("Video queue listening on http://127.0.0.1:" + config.port);
 });
 
+const uploadCleanup = setInterval(() => {
+  void purgeExpiredUploads().catch((error: unknown) => console.error("Upload cleanup failed", error));
+}, 15 * 60_000).unref();
+
 function stop() {
+  clearInterval(uploadCleanup);
   server.close(() => void db.end());
 }
 

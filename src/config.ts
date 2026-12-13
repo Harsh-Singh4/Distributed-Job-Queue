@@ -41,6 +41,7 @@ export const config = {
     directory: resolve(process.env.SOURCE_CACHE_DIR ?? resolve(root, "source-cache")),
     maxBytes: integerSetting("SOURCE_CACHE_MAX_BYTES", 0, 0),
   },
+  uploadEndpoint: process.env.S3_UPLOAD_ENDPOINT,
   s3: {
     endpoint: process.env.S3_ENDPOINT ?? "http://127.0.0.1:8333",
     region: process.env.S3_REGION ?? "us-east-1",

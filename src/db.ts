@@ -12,6 +12,7 @@ export type Job = {
   id: string;
   file_name: string;
   input_path: string;
+  input_sha256: string | null;
   output_path: string | null;
   storage_backend: "local" | "s3";
   preset: string;
@@ -66,28 +67,34 @@ async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[]
 export async function enqueueRenditions(
   uploadId: string, fileName: string, inputKey: string, heights: number[], plan: SegmentPlan | null,
   priority: JobPriority = "normal", submission?: { key: string; fingerprint: string },
+  multipart?: { id: string; sha256: string },
 ) {
   // A conflicting key skips the entire insert. A separate lookup can then see the winner.
   const result = await queueQuery<Job>(
-    `WITH registered AS (
+    `WITH ready_upload AS (
+       UPDATE multipart_uploads SET state = 'queued'
+       WHERE id = $12::uuid AND source_id = $1::uuid AND state = 'pending' AND expires_at > clock_timestamp()
+       RETURNING id
+     ), registered AS (
        INSERT INTO job_submissions (submission_key, request_fingerprint, upload_id)
-       SELECT $9::text, $10::text, $1::uuid WHERE $9::text IS NOT NULL
+       SELECT $9::text, $10::text, $1::uuid
+       WHERE $9::text IS NOT NULL AND ($12::uuid IS NULL OR EXISTS (SELECT 1 FROM ready_upload))
        ON CONFLICT (submission_key) DO NOTHING
        RETURNING upload_id
      )
      INSERT INTO jobs (
        id, upload_id, file_name, input_path, storage_backend, preset, created_at,
-       target_height, run_kind, segment_plan, segment_total, priority
+       target_height, run_kind, segment_plan, segment_total, priority, input_sha256
      )
      SELECT id, $1, $2, $3, 's3', 'mp4-' || height,
             clock_timestamp() + ord * interval '1 microsecond',
-            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8
+            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8, $11
      FROM unnest($4::uuid[], $5::int[]) WITH ORDINALITY AS renditions(id, height, ord)
      WHERE $9::text IS NULL OR EXISTS (SELECT 1 FROM registered)
      RETURNING *`,
     [uploadId, fileName, inputKey, heights.map((_, i) => i === 0 ? uploadId : randomUUID()), heights,
       plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan), priorities.indexOf(priority),
-      submission?.key ?? null, submission?.fingerprint ?? null],
+      submission?.key ?? null, submission?.fingerprint ?? null, multipart?.sha256 ?? null, multipart?.id ?? null],
   );
   if (result.rows.length === 0) return [];
   const byHeight = new Map(result.rows.map((job) => [job.target_height, job]));

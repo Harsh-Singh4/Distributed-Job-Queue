@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { db } from "./db.ts";
 import { prepareStorage } from "./config.ts";
-import { checkBucket } from "./storage.ts";
+import { checkBucket, configureUploadCors } from "./storage.ts";
 
 try {
   await prepareStorage();
@@ -15,6 +15,7 @@ try {
     }
   }
 
+  await configureUploadCors();
   await db.query(`
     CREATE TABLE IF NOT EXISTS jobs (
       id uuid PRIMARY KEY,
@@ -40,6 +41,7 @@ try {
       ADD COLUMN IF NOT EXISTS lease_until timestamptz,
       ADD COLUMN IF NOT EXISTS attempt_count int NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
       ADD COLUMN IF NOT EXISTS upload_id uuid,
+      ADD COLUMN IF NOT EXISTS input_sha256 text CHECK (input_sha256 ~ '^[0-9a-f]{64}$'),
       ADD COLUMN IF NOT EXISTS target_height int NOT NULL DEFAULT 720 CHECK (target_height >= 2),
       ADD COLUMN IF NOT EXISTS run_kind text NOT NULL DEFAULT 'whole'
         CHECK (run_kind IN ('whole', 'encode', 'assemble')),
@@ -49,6 +51,21 @@ try {
       ADD COLUMN IF NOT EXISTS encoder_fingerprint text,
       ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 2),
       ADD COLUMN IF NOT EXISTS first_claimed_at timestamptz;
+
+    CREATE TABLE IF NOT EXISTS multipart_uploads (
+      id uuid PRIMARY KEY,
+      source_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+      file_name text NOT NULL,
+      byte_size integer NOT NULL CHECK (byte_size BETWEEN 1 AND 536870912),
+      heights int[] NOT NULL,
+      priority smallint NOT NULL CHECK (priority BETWEEN 0 AND 2),
+      storage_id text,
+      expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours'
+    );
+    ALTER TABLE multipart_uploads ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'pending'
+      CHECK (state IN ('pending', 'queued', 'rejected', 'expired'));
+    CREATE INDEX IF NOT EXISTS multipart_uploads_by_expiry
+      ON multipart_uploads (expires_at) WHERE storage_id IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS job_submissions (
       submission_key text PRIMARY KEY,
