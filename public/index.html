@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Queue</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <h1>Video Queue</h1>
+      <p>Convert a video to MP4 at up to 720p.</p>
+    </header>
+
+    <section class="panel" aria-labelledby="upload-heading">
+      <h2 id="upload-heading">Upload a video</h2>
+      <form id="upload-form">
+        <label class="file-picker">
+          <input id="video" name="video" type="file" accept=".mp4,.mov,.webm,.mkv,video/*" required>
+          <span id="file-name">Choose a file</span>
+          <small>MP4, MOV, WebM, or MKV · Up to 512 MiB</small>
+        </label>
+        <div class="upload-actions">
+          <button id="submit" type="submit" disabled>Queue conversion</button>
+          <p id="upload-message" role="status" aria-live="polite"></p>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel jobs-panel" aria-labelledby="jobs-heading">
+      <header class="jobs-header">
+        <h2 id="jobs-heading">Jobs</h2>
+        <span id="queue-count"></span>
+      </header>
+      <p id="queue-error" role="status" hidden></p>
+      <p id="empty-jobs" class="empty">Uploaded videos will appear here.</p>
+      <ul id="jobs" aria-label="Conversion jobs"></ul>
+    </section>
+
+    <template id="job-template">
+      <li class="job">
+        <div class="job-details">
+          <h3></h3>
+          <p class="job-time"></p>
+          <p class="job-error" hidden></p>
+        </div>
+        <div class="job-actions">
+          <span class="status"></span>
+          <a class="download" hidden>Download MP4</a>
+        </div>
+      </li>
+    </template>
+  </main>
+</body>
+</html>
