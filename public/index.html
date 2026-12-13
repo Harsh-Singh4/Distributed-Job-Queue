@@ -14,6 +14,23 @@
       <p>Upload a video and choose the MP4 sizes you need.</p>
     </header>
 
+    <section class="panel" id="auth-panel" aria-labelledby="auth-heading">
+      <h2 id="auth-heading">Sign in</h2>
+      <form id="auth-form">
+        <label>Username <input id="username" autocomplete="username" minlength="3" maxlength="32" required></label>
+        <label>Password <input id="password" type="password" autocomplete="current-password" minlength="14" maxlength="256" required></label>
+        <label id="setup-field" hidden>Setup code <input id="setup-code" autocomplete="off" maxlength="43"></label>
+        <div class="upload-actions">
+          <button id="auth-submit" type="submit">Sign in</button>
+          <button id="setup-toggle" type="button">Use a setup code</button>
+        </div>
+        <p id="auth-message" role="status"></p>
+      </form>
+    </section>
+
+    <div id="signed-in" hidden>
+    <div class="upload-actions"><span id="signed-user"></span><button id="sign-out" type="button">Sign out</button></div>
+
     <section class="panel" aria-labelledby="upload-heading">
       <h2 id="upload-heading">Upload a video</h2>
       <form id="upload-form">
@@ -54,6 +71,8 @@
       <p id="empty-jobs" class="empty">Uploaded videos will appear here.</p>
       <ul id="jobs" aria-label="Conversion jobs"></ul>
     </section>
+
+    </div>
 
     <template id="job-template">
       <li class="job">

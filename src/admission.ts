@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
 import { createClient } from "redis";
 import { config } from "./config.ts";
@@ -12,8 +12,6 @@ redis.on("error", (error) => console.error("Rate limit store:", error.message));
 void redis.connect().catch((error: unknown) => console.error("Could not connect to rate limit store", error));
 
 const namespace = "{" + config.rateNamespace + "}";
-const clientCookie = "video_queue_client";
-let cookieSecret: string | undefined;
 
 class AdmissionUnavailable extends Error {
   constructor(cause: unknown) {
@@ -27,27 +25,6 @@ async function redisOperation<T>(action: (client: typeof redis) => Promise<T>) {
   } catch (error) {
     throw new AdmissionUnavailable(error);
   }
-}
-
-async function signClient(id: string) {
-  if (!cookieSecret) {
-    const key = namespace + ":client-cookie-secret";
-    await redisOperation((client) => client.set(key, randomBytes(32).toString("hex"), { NX: true }));
-    const secret = await redisOperation((client) => client.get(key));
-    if (!secret) throw new AdmissionUnavailable("Missing client cookie secret");
-    cookieSecret = secret;
-  }
-  return createHmac("sha256", cookieSecret).update(id).digest("base64url");
-}
-
-async function browserClient(request: Request) {
-  const cookie = request.headers.cookie?.split(";").map((value) => value.trim())
-    .find((value) => value.startsWith(clientCookie + "="))?.slice(clientCookie.length + 1);
-  const match = cookie?.match(/^([a-f0-9-]{36})\.([A-Za-z0-9_-]{43})$/);
-  if (!match) return undefined;
-  const expected = await signClient(match[1]);
-  if (!timingSafeEqual(Buffer.from(match[2]), Buffer.from(expected))) return undefined;
-  return "browser:" + match[1];
 }
 
 function peerIp(request: Request) {
@@ -97,7 +74,7 @@ export function limitMutation(kind: "submission" | "part"): RequestHandler {
   const refillMs = kind === "part" ? 1000 : 60_000 / config.submissionsPerMinute;
   return async (request, response, next) => {
     const ip = peerIp(request);
-    const owner = await browserClient(request) ?? ip;
+    const owner: string = response.locals.clientId;
     const buckets = [{ scope: kind + ":owner:" + owner, capacity, refillMs }];
     buckets.push({ scope: kind + ":network:" + ip, capacity: capacity * 10, refillMs: refillMs / 10 });
     const wait = await waitForTokens(buckets);
@@ -110,20 +87,15 @@ export function limitMutation(kind: "submission" | "part"): RequestHandler {
   };
 }
 
-export const createBrowserClient: RequestHandler = async (request, response) => {
-  response.set("Cache-Control", "no-store");
-  if (!(await browserClient(request))) {
-    const wait = await waitForTokens([{ scope: "new-client:" + peerIp(request), capacity: 4, refillMs: 150_000 }]);
-    if (wait > 0) {
-      rateLimited(response, wait);
-      return;
-    }
-    const id = randomUUID();
-    response.cookie(clientCookie, id + "." + await signClient(id), {
-      httpOnly: true, sameSite: "strict", secure: request.secure, maxAge: 30 * 24 * 60 * 60_000,
-    });
-  }
-  response.status(204).end();
+export const limitCredentials: RequestHandler = async (request, response, next) => {
+  const username: unknown = request.body?.username;
+  const account = createHash("sha256").update(typeof username === "string" ? username.slice(0, 64) : "").digest("hex");
+  const wait = await waitForTokens([
+    { scope: "auth:network:" + peerIp(request), capacity: 16, refillMs: 5000 },
+    { scope: "auth:account:" + account, capacity: 8, refillMs: 30_000 },
+  ]);
+  if (wait > 0) rateLimited(response, wait);
+  else next();
 };
 
 export function isAdmissionUnavailable(error: unknown) {

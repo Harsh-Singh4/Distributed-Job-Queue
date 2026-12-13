@@ -8,6 +8,26 @@ try {
 
   await configureUploadCors();
   await db.query(`
+    CREATE TABLE IF NOT EXISTS accounts (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      username text NOT NULL UNIQUE,
+      role text NOT NULL CHECK (role IN ('admin', 'member')),
+      password_hash text,
+      enrollment_hash text,
+      enrollment_expires_at timestamptz,
+      session_epoch bigint NOT NULL DEFAULT 0,
+      CHECK ((enrollment_hash IS NULL) = (enrollment_expires_at IS NULL)),
+      CHECK ((password_hash IS NULL) <> (enrollment_hash IS NULL))
+    );
+    CREATE TABLE IF NOT EXISTS account_sessions (
+      token_hash text PRIMARY KEY,
+      account_id uuid NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      account_epoch bigint NOT NULL,
+      expires_at timestamptz NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS account_sessions_by_account ON account_sessions (account_id);
+    CREATE INDEX IF NOT EXISTS account_sessions_by_expiry ON account_sessions (expires_at);
+
     CREATE TABLE IF NOT EXISTS jobs (
       id uuid PRIMARY KEY,
       file_name text NOT NULL,

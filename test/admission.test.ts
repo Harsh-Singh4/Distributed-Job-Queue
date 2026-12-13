@@ -25,6 +25,7 @@ async function loopbackPort() {
 
 test("two API processes share rate limits and enforce concurrent byte and job quotas", () => withQueue(async (queue) => {
   const { config } = await import("../src/config.ts");
+  const { provisionAccount } = await import("../src/accounts.ts");
   const { abortMultipartObject, deleteObject } = await import("../src/storage.ts");
   const { findUploadSession, multipartKey } = await import("../src/upload-sessions.ts");
   const scratch = await mkdtemp(join(tmpdir(), "queue-admission-test-"));
@@ -49,23 +50,34 @@ test("two API processes share rate limits and enforce concurrent byte and job qu
     });
     servers.push(server);
     let diagnostic = "";
-    server.stderr?.on("data", (chunk) => { diagnostic += chunk.toString(); });
+    for (const stream of [server.stdout, server.stderr]) {
+      stream?.on("data", (chunk) => { diagnostic += chunk.toString(); });
+    }
     const root = "http://127.0.0.1:" + port;
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const response = await fetch(root + "/").catch(() => undefined);
-      if (response?.ok) {
+    const deadline = performance.now() + 60000;
+    let lastProbe = "not attempted";
+    while (performance.now() < deadline) {
+      try {
+        const response = await fetch(root + "/readyz", { signal: AbortSignal.timeout(1500) });
         await response.body?.cancel();
-        return root;
+        if (response.ok) return root;
+        lastProbe = "HTTP " + response.status;
+      } catch (error) {
+        lastProbe = String((error as Error).cause ?? error);
       }
       assert.equal(server.exitCode, null, diagnostic);
-      await delay(100);
+      await delay(200);
     }
-    throw new Error("API did not start: " + diagnostic);
+    throw new Error("API at " + root + " did not become ready (" + lastProbe + "). " + diagnostic);
   }
 
   async function browser(root: string) {
+    const username = "member-" + randomUUID().slice(0, 8);
+    const password = randomUUID() + randomUUID();
+    const code = await provisionAccount(username, "member");
     for (let attempt = 0; attempt < 10; attempt++) {
-      const response = await fetch(root + "/clients", { method: "POST" });
+      const response = await fetch(root + "/auth/enroll", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password, code }) });
       if (response.status === 503) {
         await delay(100);
         continue;
@@ -90,7 +102,15 @@ test("two API processes share rate limits and enforce concurrent byte and job qu
 
   try {
     const [first, second] = await Promise.all([api(), api()]);
+    assert.equal((await fetch(first + "/jobs")).status, 401);
+    assert.equal((await fetch(first + "/jobs/" + randomUUID() + "/output", { method: "HEAD" })).status, 401);
     const [burstClient, peer, byteClient, jobClient] = await Promise.all([browser(first), browser(second), browser(first), browser(second)]);
+    const malformed = await fetch(first + "/uploads/" + randomUUID(), {
+      method: "PUT", headers: { Cookie: peer, "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "too-large.mp4", bytes: 537_000_000, heights: "360" }),
+    });
+    assert.equal(malformed.status, 400);
+    await malformed.body?.cancel();
     const burst = await Promise.all(Array.from({ length: 10 }, (_, i) =>
       register(i % 2 === 0 ? first : second, burstClient, 4, "192.0.2." + (i + 1))));
     assert.equal(burst.filter(({ status }) => status === 200).length, 6);
@@ -98,6 +118,13 @@ test("two API processes share rate limits and enforce concurrent byte and job qu
     assert.equal(limited.length, 4);
     assert.ok(limited.every(({ body, wait }) => body.code === "rate_limited" && Number(wait) > 0));
     assert.equal((await register(second, peer, 4)).status, 200);
+    assert.equal((await fetch(second + "/queue/metrics", { headers: { Cookie: peer } })).status, 403);
+    const foreignOrigin = await fetch(first + "/uploads/" + randomUUID(), {
+      method: "PUT", headers: { Cookie: peer, Origin: "https://outside.invalid", "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "outside.mp4", bytes: 4, heights: "360" }),
+    });
+    assert.equal(foreignOrigin.status, 403);
+    await foreignOrigin.body?.cancel();
     console.log("Shared burst: 6 accepted, 4 rate-limited, peer accepted");
 
     const reservations = await Promise.all([first, second, first].map((root) => register(root, byteClient, 700_000)));
@@ -137,13 +164,35 @@ test("two API processes share rate limits and enforce concurrent byte and job qu
     assert.equal(replay.status, 202);
     assert.equal(replay.body.id, pair[winner].body.id);
     assert.equal(replay.body.renditions.length, 2);
+    for (const suffix of ["", "/output", "/retry"]) {
+      const foreign = await fetch(first + "/jobs/" + replay.body.id + suffix, {
+        method: suffix === "/retry" ? "POST" : "GET", headers: { Cookie: peer },
+      });
+      assert.equal(foreign.status, 404);
+      await foreign.body?.cancel();
+    }
+    const own = await fetch(second + "/jobs/" + replay.body.id, { headers: { Cookie: jobClient } });
+    assert.equal(own.status, 200);
+    assert.equal((await own.json()).id, replay.body.id);
     assert.equal((await submit(second, peer, randomUUID(), "360")).status, 202);
     await queue.db.query("UPDATE jobs SET state = 'failed' WHERE id = $1", [replay.body.id]);
     assert.equal((await submit(first, jobClient, randomUUID(), "360")).status, 202);
     const retry = await fetch(second + "/jobs/" + replay.body.id + "/retry", { method: "POST", headers: { Cookie: jobClient } });
     assert.equal(retry.status, 429);
     assert.equal((await retry.json()).code, "active_jobs");
-    console.log("Concurrent admissions: one byte reservation and one two-rendition publication won");
+    const logout = await fetch(first + "/auth/logout", { method: "POST", headers: { Cookie: jobClient } });
+    assert.equal(logout.status, 204);
+    assert.equal((await fetch(second + "/jobs/" + replay.body.id, { headers: { Cookie: jobClient } })).status, 401);
+    const badLogin = { username: "missing-" + randomUUID().slice(0, 8), password: randomUUID() };
+    for (let attempt = 0; attempt < 9; attempt++) {
+      const auth = await fetch((attempt % 2 === 0 ? first : second) + "/auth/login", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(badLogin),
+      });
+      assert.equal(auth.status, attempt < 8 ? 401 : 429);
+      if (attempt === 8) assert.ok(Number(auth.headers.get("Retry-After")) > 0);
+      await auth.body?.cancel();
+    }
+    console.log("Cross-account boundaries and shared sign-in throttling verified");
   } finally {
     await Promise.all(servers.map(async (server) => {
       if (server.exitCode === null && server.signalCode === null) {

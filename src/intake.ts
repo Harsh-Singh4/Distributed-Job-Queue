@@ -15,7 +15,7 @@ export function parseOutputSettings(heights: unknown, priorityField: unknown) {
 }
 
 export function uploadFileName(name: string) {
-  return name.trim().slice(0, 255) || "Uploaded video";
+  return name.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, "").trim().slice(0, 255) || "Uploaded video";
 }
 
 export async function prepareVideo(path: string, requestedHeights: number[]) {

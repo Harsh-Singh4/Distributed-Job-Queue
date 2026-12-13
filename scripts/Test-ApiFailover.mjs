@@ -4,11 +4,12 @@ import { randomUUID } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { demoSession } from "./demo-session.mjs";
 
 const run = promisify(execFile);
 const [fixture] = process.argv.slice(2);
 assert.ok(fixture, "Pass a 720p or larger video over 8 MiB to exercise both renditions and multipart resume.");
-const base = process.env.QUEUE_DEMO_URL ?? "http://127.0.0.1:3000";
+const base = process.env.QUEUE_DEMO_URL ?? "https://127.0.0.1:3000";
 const video = await openAsBlob(fixture, { type: "application/octet-stream" });
 assert.ok(video.size > 8 * 1024 * 1024, "The fixture must span at least two upload parts.");
 const replicas = new Set(["api-a", "api-b"]);
@@ -39,10 +40,7 @@ async function docker(...args) {
 }
 
 await observedReplicas(2);
-const client = await fetch(base + "/clients", { method: "POST" });
-assert.equal(client.status, 204, await client.text());
-const cookie = client.headers.get("Set-Cookie")?.split(";")[0];
-assert.ok(cookie);
+const cookie = await demoSession(base);
 const id = randomUUID();
 const uploadUrl = base + "/uploads/" + id;
 const settings = JSON.stringify({
@@ -100,13 +98,13 @@ try {
   const deadline = Date.now() + 360_000;
   for (const jobId of expected) {
     for (;;) {
-      const job = await json(await fetch(base + "/jobs/" + jobId), 200);
+      const job = await json(await fetch(base + "/jobs/" + jobId, { headers: { Cookie: cookie } }), 200);
       assert.notEqual(job.state, "failed", JSON.stringify(job));
       if (job.state === "succeeded") break;
       assert.ok(Date.now() < deadline, JSON.stringify(job));
       await delay(1500);
     }
-    const output = await fetch(base + "/jobs/" + jobId + "/output", { headers: { Range: "bytes=0-1023" } });
+    const output = await fetch(base + "/jobs/" + jobId + "/output", { headers: { Cookie: cookie, Range: "bytes=0-1023" } });
     assert.equal(output.headers.get("X-Queue-Replica"), survivor);
     assert.equal(output.status, 206);
     assert.equal((await output.arrayBuffer()).byteLength, 1024);

@@ -68,7 +68,7 @@ function framesInSegment(plan: SegmentPlan, index: number) {
 }
 
 export async function encoderFingerprint() {
-  const { stdout } = await runMediaTool(config.ffmpeg, ["-version"], "FFmpeg version check", 5000);
+  const { stdout } = await runMediaTool(config.ffmpeg, ["-version"], "FFmpeg version check", 15_000);
   return createHash("sha256").update(stdout.replaceAll("\r", "")).digest("hex");
 }
 

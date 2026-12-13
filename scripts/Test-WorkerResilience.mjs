@@ -7,10 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { demoSession } from "./demo-session.mjs";
 
 const [fixture] = process.argv.slice(2);
 assert.ok(fixture, "Pass a short video fixture that can encode within eight seconds.");
-const base = process.env.QUEUE_DEMO_URL ?? "http://127.0.0.1:3000";
+const base = process.env.QUEUE_DEMO_URL ?? "https://127.0.0.1:3000";
 const run = promisify(execFile);
 const suffix = randomUUID().slice(0, 8);
 const proxy = "queue-storage-fault-" + suffix;
@@ -49,7 +50,7 @@ if [ "$1" != "-version" ] && [ -f /drill/arm-watchdog ] && [ ! -f /tmp/watchdog-
   echo "$$" > /tmp/watchdog-pid
   exec node -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'
 fi
-exec /usr/local/bin/ffmpeg "$@"
+exec ffmpeg "$@"
 `;
 
 async function docker(...args) {
@@ -85,14 +86,14 @@ async function submit(cookie, name, priority = "normal") {
   return result.id;
 }
 
-async function ready(id) {
+async function ready(cookie, id) {
   const job = await waitFor(async () => {
-    const response = await fetch(base + "/jobs/" + id);
+    const response = await fetch(base + "/jobs/" + id, { headers: { Cookie: cookie } });
     const status = await response.json();
     assert.notEqual(status.state, "failed", JSON.stringify(status));
     return status.state === "succeeded" && status;
   }, "a completed conversion");
-  const output = await fetch(base + "/jobs/" + id + "/output", { method: "HEAD" });
+  const output = await fetch(base + "/jobs/" + id + "/output", { method: "HEAD", headers: { Cookie: cookie } });
   assert.equal(output.status, 200);
   assert.ok(Number(output.headers.get("Content-Length")) > 0);
   return job;
@@ -114,10 +115,7 @@ try {
   await writeFile(join(work, "proxy.mjs"), proxyCode);
   await writeFile(join(work, "encoder.sh"), encoder);
 
-  const response = await fetch(base + "/clients", { method: "POST" });
-  assert.equal(response.status, 204, await response.text());
-  const cookie = response.headers.get("Set-Cookie")?.split(";")[0];
-  assert.ok(cookie);
+  const cookie = await demoSession(base);
 
   restoreWorkers = true;
   await docker(...compose, "stop", "worker-a", "worker-b");
@@ -139,7 +137,7 @@ try {
   assert.ok(limits.Tmpfs["/tmp/video-queue/work"].includes("size="));
 
   const storageJob = await submit(cookie, "storage-recovery-" + suffix + ".mp4");
-  await ready(storageJob);
+  await ready(cookie, storageJob);
   const storageAttempts = await attempts(storageJob);
   assert.match(storageAttempts[0].error, /Object storage could not download an object/);
   assert.equal(storageAttempts.at(-1).state, "succeeded");
@@ -153,8 +151,8 @@ try {
   await waitFor(() => docker("exec", worker, "test", "-f", "/tmp/watchdog-pid")
     .then(() => true, () => false), "the injected hang");
   const next = await submit(cookie, "worker-slot-released-" + suffix + ".mp4");
-  await ready(next);
-  await ready(stuck);
+  await ready(cookie, next);
+  await ready(cookie, stuck);
   const failedAttempt = (await attempts(stuck))[0];
   const nextAttempt = (await attempts(next))[0];
   assert.equal(failedAttempt.state, "failed");

@@ -20,10 +20,11 @@ x-api-env: &api-env
   PORT: "3000"
   API_BIND_HOST: "0.0.0.0"
   API_PUBLIC_PORT: ${QUEUE_PUBLIC_PORT:-3000}
+  API_PUBLIC_ORIGIN: "https://127.0.0.1:${QUEUE_PUBLIC_PORT:-3000}"
   API_TRUSTED_PROXY: ${QUEUE_PROXY_SUBNET:-172.30.42.0/28}
   API_LEGACY_OUTPUT_DIR: /legacy-outputs
   REDIS_URL: redis://redis:6379
-  S3_UPLOAD_ENDPOINT: ${S3_UPLOAD_ENDPOINT:-http://127.0.0.1:8333}
+  S3_UPLOAD_ENDPOINT: "https://127.0.0.1:${QUEUE_PUBLIC_PORT:-3000}"
   QUEUE_RATE_NAMESPACE: ${QUEUE_RATE_NAMESPACE:-distributed-video-queue}
   QUEUE_SUBMISSION_BURST: ${QUEUE_SUBMISSION_BURST:-6}
   QUEUE_SUBMISSIONS_PER_MINUTE: ${QUEUE_SUBMISSIONS_PER_MINUTE:-6}
@@ -41,6 +42,8 @@ x-api: &api
     redis:
       condition: service_healthy
   networks: [default, api-edge]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
   volumes:
     - type: bind
       source: "${DATA_DIR:-./.data}/outputs"
@@ -55,9 +58,12 @@ x-api: &api
 x-worker: &worker
   <<: *runtime
   profiles: ["workers"]
+  restart: "on-failure:5"
   cpus: ${WORKER_CPUS:-3.0}
   mem_limit: ${WORKER_MEMORY_LIMIT:-1536m}
   pids_limit: 192
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
   tmpfs:
     - "/tmp/video-queue/work:rw,size=${WORKER_SCRATCH_SIZE:-1g},uid=1000,gid=1000,mode=0700"
   depends_on:
@@ -134,12 +140,20 @@ services:
 
   api-a:
     <<: *api
+    networks:
+      default:
+      api-edge:
+        aliases: [api-a-edge]
     environment:
       <<: *api-env
       API_INSTANCE: api-a
 
   api-b:
     <<: *api
+    networks:
+      default:
+      api-edge:
+        aliases: [api-b-edge]
     environment:
       <<: *api-env
       API_INSTANCE: api-b
@@ -149,11 +163,16 @@ services:
     profiles: ["api"]
     ports:
       - "127.0.0.1:${QUEUE_PUBLIC_PORT:-3000}:8080"
-    networks: [api-edge]
+    networks: [api-edge, default]
+    environment:
+      QUEUE_S3_PART_PATH: "/${S3_BUCKET:-video-queue}/inputs/multipart/"
+      QUEUE_PUBLIC_HOST: "127.0.0.1:${QUEUE_PUBLIC_PORT:-3000}"
+      QUEUE_LOCALHOST_HOST: "localhost:${QUEUE_PUBLIC_PORT:-3000}"
     volumes:
       - ./deploy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${QUEUE_TLS_DIR:-./.tls}:/usr/local/etc/haproxy/tls:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/readyz"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/livez"]
       interval: 3s
       timeout: 2s
       retries: 10

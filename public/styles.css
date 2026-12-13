@@ -9,6 +9,11 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
+#auth-form { display: grid; gap: 14px; max-width: 380px; }
+#auth-form label { display: grid; gap: 6px; }
+#auth-form input { font: inherit; padding: 8px 10px; width: 100%; border: 1px solid #839e9a; border-radius: 6px; }
+#auth-message:empty { display: none; }
+#signed-in > .upload-actions { margin-bottom: 16px; justify-content: space-between; }
 
 body { margin: 0; }
 

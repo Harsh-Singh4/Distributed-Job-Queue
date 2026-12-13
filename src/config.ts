@@ -29,6 +29,7 @@ export const config = {
   api: {
     bindHost: process.env.API_BIND_HOST ?? "127.0.0.1",
     publicPort: integerSetting("API_PUBLIC_PORT", port),
+    publicOrigin: process.env.API_PUBLIC_ORIGIN,
     instance: process.env.API_INSTANCE ?? "standalone",
     trustedProxy: process.env.API_TRUSTED_PROXY,
     legacyOutputDir: process.env.API_LEGACY_OUTPUT_DIR,

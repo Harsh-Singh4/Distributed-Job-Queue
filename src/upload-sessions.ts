@@ -50,7 +50,7 @@ function ensureActive(session: UploadSession) {
 export async function findUploadSession(id: string, clientId?: string, connection: typeof db | PoolClient = db) {
   const { rows } = await connection.query<UploadSession>(`
     SELECT * FROM multipart_uploads WHERE id = $1
-      AND ($2::text IS NULL OR client_id IS NULL OR client_id = $2)
+      AND ($2::text IS NULL OR client_id = $2)
   `, [id, clientId ?? null]);
   if (!rows[0]) throw new UploadProblem(404, "Upload session not found.");
   return rows[0];
@@ -71,21 +71,12 @@ export async function registerUpload(
       `, [id, fileName, bytes, heights, band, clientId ?? null]);
       session = inserted.rows[0] ?? await findUploadSession(id, clientId, connection);
     }
-    if (clientId && session.client_id !== null && session.client_id !== clientId) {
+    if (clientId && session.client_id !== clientId) {
       throw new UploadProblem(404, "Upload session not found.");
     }
     if (session.file_name !== fileName || session.byte_size !== bytes || session.priority !== band
       || session.heights.join(",") !== heights.join(",")) {
       throw new UploadProblem(409, "This upload session already belongs to a different file or settings.");
-    }
-    if (clientId && session.client_id === null && session.state === "pending" && session.expires_at.getTime() > Date.now()) {
-      // A resume can adopt a pending session from before quota enforcement.
-      await checkClientCapacity(connection, clientId, bytes, 0);
-      const updated = await connection.query<UploadSession>(`
-        UPDATE multipart_uploads SET client_id = $2 WHERE id = $1 AND client_id IS NULL AND state = 'pending'
-        RETURNING *
-      `, [id, clientId]);
-      session = updated.rows[0] ?? await findUploadSession(id, clientId, connection);
     }
     return session;
   }

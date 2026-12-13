@@ -40,7 +40,7 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
-Open [Video Queue](http://127.0.0.1:3000). The database listens on loopback port `5433`. Uploaded media and converted files are stored outside Git.
+Open the native development API at [Video Queue](http://127.0.0.1:3000) and use the account setup in [Testing, security, and recovery](#testing-security-and-recovery). The database listens on loopback port `5433`. Uploaded media and converted files are stored outside Git.
 
 ### Stage 2 exit check
 
@@ -68,7 +68,7 @@ docker compose --profile workers up -d --no-build worker-a worker-b
 npm.cmd run api
 ```
 
-Open [Video Queue](http://127.0.0.1:3000). The two containers have separate filesystems and hostnames. Each can reach the same database and private bucket. For a single-machine run with a native worker, use `npm.cmd run dev` with the container workers stopped. A native worker can also process older jobs whose input paths still point to this workstation.
+For this native API workflow, open [Video Queue](http://127.0.0.1:3000) and sign in. The two containers have separate filesystems and hostnames. Each can reach the same database and private bucket. For a single-machine run with a native worker, use `npm.cmd run dev` with the container workers stopped. A native worker can also process older jobs whose input paths still point to this workstation.
 
 Production or multi-machine workers use the same image with `DATABASE_URL`, `S3_ENDPOINT`, `S3_BUCKET`, and matching S3 credentials for services reachable on their private network. Set `QUEUE_LOCAL_JOBS=false` on machines without the legacy files.
 
@@ -129,7 +129,7 @@ Run `npm.cmd run test:priority` with PostgreSQL and storage available. It replay
 | Aging disabled | 49 ms | 16 ms | Still queued after about 360 s |
 | Aging enabled | 40 ms | 15 ms | Started on claim 10, after about 360 s |
 
-The [queue metrics endpoint](http://127.0.0.1:3000/queue/metrics) reports the live queue. A null p95 means the band has no claimed jobs in the data. A null oldest runnable wait means the band has no time-eligible queued work. Jobs expose enqueue, first claim, and finish timestamps. Each attempt records its dispatch number, whether aging selected it, and how many segments were saved when it was claimed.
+The [queue metrics endpoint](https://127.0.0.1:3000/queue/metrics) reports the live queue for an administrator. A null p95 means the band has no claimed jobs in the data. A null oldest runnable wait means the band has no time-eligible queued work. Jobs expose enqueue, first claim, and finish timestamps. Each attempt records its dispatch number, whether aging selected it, and how many segments were saved when it was claimed.
 
 ### Check priority and recovery
 
@@ -171,7 +171,7 @@ The upload form sends 8 MiB parts straight to SeaweedFS with short-lived signed 
 
 PostgreSQL records the session for 24 hours. The API checks the part numbers and sizes, completes the object, and reads it once to validate the media before queuing the renditions. A repeated completion returns the original job IDs. The API periodically cleans up expired uploads. The existing `POST /jobs` API remains available for clients that send the file in a single request.
 
-Run `npm.cmd run db:setup` before updating an existing installation. It also allows direct PUTs from the local app's loopback origins in the bucket's CORS configuration. If the browser uses a different SeaweedFS address from the server, set `S3_UPLOAD_ENDPOINT` to the browser-reachable address. The setup commands and default ports work on this workstation.
+Run `npm.cmd run db:setup` before updating an existing installation. The HTTPS gateway accepts signed multipart PUTs on the application's own origin. In the native development workflow, database setup adds the loopback CORS origins to the bucket. Set `S3_UPLOAD_ENDPOINT` for a separate browser-reachable storage endpoint in that workflow. The setup commands and default ports work on this workstation.
 
 For the demo, upload the 66-second 1080p fixture at 360p and 720p. Pause after a few parts, click **Resume upload**, and verify that the saved count is restored and both outputs appear once. In the live browser test I interrupted part 7 after six complete parts. The old upload path resent 94,010,019 bytes. The new path sent only parts 7 through 12, totaling 43,678,371 bytes on resume. FFprobe confirmed 66 seconds of H.264 video and AAC audio in both outputs.
 
@@ -179,7 +179,7 @@ Run `node --import tsx --test test/multipart.test.ts` with PostgreSQL and Seawee
 
 ### Share rate limits and enforce client quotas
 
-Start Redis alongside PostgreSQL and SeaweedFS, then run `npm.cmd run db:setup` and restart the API. Browser clients get a signed cookie. API clients can obtain the same cookie with `POST /clients` and send it on later requests. Requests without a valid cookie share the limits for their connection IP. This local queue still uses anonymous clients. A separate IP limit applies to browser clients on the same network.
+Start Redis alongside PostgreSQL and SeaweedFS, then run `npm.cmd run db:setup` and restart the API. Sign in to obtain a session cookie. Submission and byte limits are scoped to the authenticated account, and a separate IP limit applies across accounts on the same network.
 
 The default submission bucket allows a burst of six requests and refills six tokens per minute. Starting or resuming an upload, completing it, submitting through `POST /jobs`, and retrying a failed job use that bucket. Part signing has its own burst of 64 so a maximum-size video can request all its parts. Rate-limited requests return HTTP 429 with `Retry-After`. The dashboard and downloads remain available if Redis is down, and upload mutations return HTTP 503. [Redis rate limiter documentation](https://redis.io/docs/latest/develop/use-cases/rate-limiter/)
 
@@ -194,13 +194,14 @@ Run `node --import tsx --test test/admission.test.ts` to repeat the burst across
 Stop the standalone `npm.cmd run api` process before binding HAProxy to the same port. From the project folder, run these commands in PowerShell.
 
 ```powershell
+node scripts/Initialize-LocalTls.mjs
 docker compose --profile api build api-a
 docker compose --profile api --profile workers up -d --no-build --wait
 ```
 
-Open the [Video Queue](http://127.0.0.1:3000). HAProxy is the browser entry point and sends requests to healthy replicas in round-robin order. Each replica checks PostgreSQL at `/readyz`; `/livez` reports whether its HTTP process responds. HAProxy overwrites forwarded client headers and Express trusts the dedicated proxy network. The proxy retries connection failures when the request has yet to be sent. [HAProxy configuration manual](https://docs.haproxy.org/3.0/configuration.html) · [Express proxy trust](https://expressjs.com/en/guide/behind-proxies/)
+Open the [Video Queue](https://127.0.0.1:3000) using the localhost certificate and account setup below. HAProxy is the browser entry point and sends requests to healthy replicas in round-robin order. Each replica checks PostgreSQL at `/readyz`; `/livez` reports whether its HTTP process responds. HAProxy overwrites forwarded client headers and Express trusts the dedicated proxy network. The proxy retries connection failures when the request has yet to be sent. [HAProxy configuration manual](https://docs.haproxy.org/3.0/configuration.html) · [Express proxy trust](https://expressjs.com/en/guide/behind-proxies/)
 
-Both replicas read the same PostgreSQL upload sessions and Redis limits, and both use the private SeaweedFS bucket. A replica's temporary validation files are local scratch space. Existing Stage 2 outputs are available through a read-only mount of `DATA_DIR/outputs`. To keep the standalone API open while trying HAProxy, set `QUEUE_PUBLIC_PORT` to another port before starting Compose. The API setup service applies the corresponding bucket CORS origins. Set `QUEUE_DEMO_URL` to that URL if you run the demo on an alternate port.
+Both replicas read the same PostgreSQL upload sessions and Redis limits, and both use the private SeaweedFS bucket. A replica's temporary validation files are local scratch space. Existing Stage 2 outputs are available through a read-only mount of `DATA_DIR/outputs`. To keep the standalone API open while trying HAProxy, set `QUEUE_PUBLIC_PORT` to another port before starting Compose. Set `QUEUE_DEMO_URL` to that HTTPS URL if you run the demo on an alternate port. The live demos use the certificate and account variables in the QA section.
 
 The demo saves the first part of an upload, stops the replica that opened the session, and completes both conversions through the survivor. It repeats the completion request, checks the original job IDs, downloads a byte range from each MP4, and starts the stopped replica again.
 
@@ -236,3 +237,46 @@ node scripts/Test-WorkerResilience.mjs 'D:/DistributedVideoQueue/fixtures/short-
 The live drill pauses the normal workers, runs a disposable worker behind a fault-injecting storage proxy, and restores both workers when it finishes. In the drill, three HTTP 503 responses exhausted one storage request budget and the next job attempt produced a playable output. The eight-second watchdog killed a child that ignored graceful termination, and the same worker processed the next job and recovered the interrupted conversion. A separate scratch-limit check returned `ENOSPC` on an oversized write.
 
 The automated tests cover stalled reads, truncated downloads, cancellation, permanent storage errors, and hard termination. The resilience tests run on both Windows and the Linux worker image.
+
+## Testing, security, and recovery
+
+### Start the secured app
+
+```powershell
+node scripts/Initialize-LocalTls.mjs
+docker compose --profile api build api-a
+docker compose --profile api --profile workers up -d --no-build --wait
+```
+
+Use [Video Queue over HTTPS](https://127.0.0.1:3000). The localhost certificate is self-signed. Configure a client to trust the specific certificate in `.tls/localhost.pem`, or use a certificate issued by your development CA in `.tls/queue.pem`. For Node demos, set `NODE_EXTRA_CA_CERTS` to the absolute path of the public certificate. Keep the TLS private key and account setup codes in private local storage. Direct native API runs bind to loopback HTTP for development and use a separate development cookie.
+
+Create an account with `node --import tsx scripts/Manage-Account.mjs create USERNAME`. Add `--admin` for the installation operator. Select **Use a setup code** on the login screen and choose a password of at least 14 characters. A setup code expires after 24 hours and works once. The `reset` operation creates a new code and revokes existing sessions. Members can access their own jobs, downloads, and upload sessions. Administrators can also access the earlier local queue history and global metrics. Uploads from the earlier anonymous UI expire under their original session limits.
+
+Passwords use salted scrypt. PostgreSQL stores hashes of random session tokens and enforces a 12-hour lifetime. HTTPS sessions use Secure, HttpOnly, SameSite cookies. The API checks browser origins for writes, validates upload metadata and ranges, uses restrictive content-security headers, and rate-limits sign-in across replicas. The HTTPS gateway forwards signed part PUTs to storage and strips app credentials from those requests. API and worker containers run as a non-root user with capabilities dropped. [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) · [OWASP session management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+
+The Docker runtime gets FFmpeg from Debian's security-maintained packages. The verified image uses FFmpeg 7.1.6. Finish checkpointed jobs before rolling out a new encoder build so workers can continue using the fingerprint recorded with their segments. [Debian FFmpeg security tracker](https://security-tracker.debian.org/tracker/source-package/ffmpeg)
+
+### Reproduce QA checks
+
+```powershell
+npm.cmd run typecheck
+npm.cmd test
+npm.cmd audit
+```
+
+For the live API drills, set `QUEUE_DEMO_USERNAME` and `QUEUE_DEMO_PASSWORD` for a dedicated test account, or point `QUEUE_DEMO_SESSION_FILE` to a private file with a valid session cookie. Use `node scripts/Test-QueueLoad.mjs 360 16` for authenticated reads across both replicas. The local run completed 360 reads at concurrency 16 with a p95 of 310 ms. These results describe this workstation and workload. Docker Scout reported zero critical and seven high findings in the application image's Debian packages. Debian tracks the outstanding findings in Expat, Speex, and Perl. [Expat tracker](https://security-tracker.debian.org/tracker/source-package/expat) · [Speex tracker](https://security-tracker.debian.org/tracker/source-package/speex) · [Perl tracker](https://security-tracker.debian.org/tracker/source-package/perl)
+
+The browser test requires Playwright and Microsoft Edge and pins the local certificate's public-key fingerprint for the test. Set `PLAYWRIGHT_MODULE` to the installed Playwright module if needed. Set `QUEUE_BROWSER_CREDENTIALS_FILE` to a private JSON file containing `username` and `password`, then pass an upload fixture larger than 8 MiB to `node scripts/Test-QueueBrowser.mjs`. The test verifies login, pause after the first part, resume, conversion, download, and logout. The API tests cover unauthenticated requests, cross-account isolation, cross-origin writes, upload size validation, shared sign-in limits, single-use setup codes, expired and revoked sessions, job quotas, and worker and storage failures.
+
+### Back up and test recovery
+
+Set `QUEUE_BACKUP_KEY_FILE` to a private file containing a randomly generated passphrase of at least 24 bytes. Keep a separate protected copy of the key. Choose a new directory for each snapshot.
+
+```powershell
+node scripts/Backup-Queue.mjs create 'D:/DistributedVideoQueue/backups/my-snapshot'
+node scripts/Backup-Queue.mjs restore 'D:/DistributedVideoQueue/backups/my-snapshot'
+```
+
+Creation stops the Compose queue and its data services so PostgreSQL, SeaweedFS, Redis, and the legacy outputs are snapshotted together. It restarts the services afterward. Archives use AES-256-GCM with a scrypt-derived key and authenticate before restore. New backups record the storage image digests inside authenticated metadata so restore can run with the built application image and access to the recorded storage images. The restore drill creates separate volumes and a private network, checks the database snapshot and Redis, verifies a recovered source against its SHA-256, and probes the restored MP4. Add `--retain` to keep the recovered volumes for an operator-controlled cutover. Save deployment configuration and certificates separately. Live volume encryption depends on the host or storage provider. The local Compose service ports are loopback-only and retain local development credentials.
+
+The verified recovery drill ran from outside the project directory and restored 54 jobs, one account, and 98 video checkpoints. It checked a stored input against its SHA-256 and probed the corresponding output. Separate checks rejected an incorrect backup passphrase and altered ciphertext before creating restore volumes.

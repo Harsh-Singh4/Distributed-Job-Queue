@@ -6,7 +6,9 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler, type Response } from "express";
 import multer from "multer";
-import { closeAdmission, createBrowserClient, isAdmissionUnavailable, limitMutation } from "./admission.ts";
+import { canReadOwner, purgeExpiredSessions } from "./accounts.ts";
+import { closeAdmission, isAdmissionUnavailable, limitMutation } from "./admission.ts";
+import { authRoutes, requireAccount, securityHeaders, verifyRequestOrigin } from "./security.ts";
 import { config, prepareStorage } from "./config.ts";
 import { db, enqueueRenditions, findJob, findSubmission, priorities, publicJob, queueMetrics, recentJobs, retryJob, type Job } from "./db.ts";
 import { parseOutputSettings, prepareVideo, uploadFileName } from "./intake.ts";
@@ -22,6 +24,7 @@ import {
 await prepareStorage();
 const app = express();
 app.disable("x-powered-by");
+app.use(securityHeaders);
 if (config.api.trustedProxy) app.set("trust proxy", config.api.trustedProxy);
 app.use((_request, response, next) => {
   response.set("X-Queue-Replica", config.api.instance);
@@ -53,18 +56,18 @@ const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 const upload = multer({
   dest: config.paths.incoming,
-  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 2, fieldSize: 64 },
+  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 2, parts: 4, fieldSize: 64, fieldNameSize: 32 },
 });
 
-app.use(["/jobs", "/uploads"], (_request, response, next) => {
+app.use(verifyRequestOrigin);
+app.use("/auth", authRoutes);
+app.use(["/jobs", "/uploads", "/queue"], (_request, response, next) => {
   response.set("Cache-Control", "no-store");
   next();
-});
+}, requireAccount);
 
 const limitSubmission = limitMutation("submission");
 const limitPart = limitMutation("part");
-
-app.post("/clients", createBrowserClient);
 
 function submissionFingerprint(sha256: string, fileName: string, heights: number[], priority: string) {
   return createHash("sha256").update(JSON.stringify([sha256, fileName, heights, priority])).digest("hex");
@@ -77,7 +80,7 @@ function acceptedSubmission(response: Response, jobs: Job[]) {
 
 async function replaySubmission(response: Response, submission: { key: string; fingerprint: string }) {
   const existing = await findSubmission(submission.key);
-  if (!existing) return false;
+  if (!existing || !canReadOwner(response.locals.account, existing.jobs[0].client_id)) return false;
   if (existing.fingerprint !== submission.fingerprint) {
     response.status(409).json({ error: "This idempotency key was already used for a different upload." });
   } else {
@@ -117,8 +120,8 @@ app.post("/jobs", limitSubmission, upload.single("video"), async (request, respo
     if (key !== undefined) {
       const fingerprint = submissionFingerprint(sha256, fileName, requestedHeights, priority);
       submission = { key: clientId + "/" + key, fingerprint };
-      // Unscoped keys belong to submissions made before client quotas were introduced.
-      if (await replaySubmission(response, submission) || await replaySubmission(response, { key, fingerprint })) return;
+      if (await replaySubmission(response, submission)) return;
+      if (response.locals.account.role === "admin" && await replaySubmission(response, { key, fingerprint })) return;
     }
 
     const { heights, plan } = await prepareVideo(file.path, requestedHeights);
@@ -181,6 +184,7 @@ app.put("/uploads/:uploadId", limitSubmission, express.json({ limit: "4kb" }), a
 });
 
 app.post("/uploads/:uploadId/parts/:part", limitPart, async (request, response) => {
+  if (!/^[1-9][0-9]?$/.test(request.params.part)) throw new UploadProblem(400, "Invalid part number.");
   const session = await openMultipartUpload(await findUploadSession(request.params.uploadId, response.locals.clientId));
   response.json({ url: await signPart(session, Number(request.params.part)) });
 });
@@ -238,16 +242,20 @@ app.post("/uploads/:uploadId/complete", limitSubmission, async (request, respons
 });
 
 app.get("/jobs", async (_request, response) => {
-  response.json((await recentJobs()).map(publicJob));
+  response.json((await recentJobs(response.locals.clientId, response.locals.account.role === "admin")).map(publicJob));
 });
 
 app.get("/queue/metrics", async (_request, response) => {
-  response.set("Cache-Control", "no-store").json(await queueMetrics());
+  if (response.locals.account.role !== "admin") {
+    response.status(403).json({ error: "Administrator access is required." });
+    return;
+  }
+  response.json(await queueMetrics());
 });
 
 app.get("/jobs/:id", async (request, response) => {
   const job = idPattern.test(request.params.id) ? await findJob(request.params.id) : null;
-  if (!job) {
+  if (!job || !canReadOwner(response.locals.account, job.client_id)) {
     response.status(404).json({ error: "Job not found." });
     return;
   }
@@ -258,7 +266,7 @@ app.post("/jobs/:id/retry", limitSubmission, async (request, response) => {
   const id = request.params.id;
   const clientId: string = response.locals.clientId;
   const job = idPattern.test(id) ? await findJob(id) : undefined;
-  if (!job || (job.client_id !== null && job.client_id !== clientId)) {
+  if (!job || !canReadOwner(response.locals.account, job.client_id)) {
     response.status(404).json({ error: "Job not found." });
     return;
   }
@@ -266,7 +274,7 @@ app.post("/jobs/:id/retry", limitSubmission, async (request, response) => {
     response.status(409).json({ error: "Only failed jobs can be queued again." });
     return;
   }
-  const queued = job.client_id === null ? await retryJob(id) : await withClientQuota(clientId, async (connection) => {
+  const queued = job.client_id !== clientId ? await retryJob(id) : await withClientQuota(clientId, async (connection) => {
     if ((await findJob(id, connection))?.state !== "failed") return undefined;
     await checkClientCapacity(connection, clientId, job.source_bytes ?? 0, 1, job.upload_id);
     return retryJob(id, connection);
@@ -280,7 +288,7 @@ app.post("/jobs/:id/retry", limitSubmission, async (request, response) => {
 
 app.get("/jobs/:id/output", async (request, response, next) => {
   const job = idPattern.test(request.params.id) ? await findJob(request.params.id) : null;
-  if (!job) {
+  if (!job || !canReadOwner(response.locals.account, job.client_id)) {
     response.status(404).json({ error: "Job not found." });
     return;
   }
@@ -289,6 +297,11 @@ app.get("/jobs/:id/output", async (request, response, next) => {
     return;
   }
 
+  const range = request.headers.range;
+  if (range !== undefined && !/^bytes=(?:[0-9]{1,15}-[0-9]{0,15}|-[0-9]{1,15})$/.test(range)) {
+    response.status(416).json({ error: "Request a single valid byte range." });
+    return;
+  }
   const filename = "video-" + job.id.slice(0, 8) + (job.upload_id ? "-" + job.target_height + "p" : "") + ".mp4";
   if (job.storage_backend === "local") {
     const storedName = win32.basename(basename(job.output_path));
@@ -305,7 +318,7 @@ app.get("/jobs/:id/output", async (request, response, next) => {
   const disconnect = () => abort.abort();
   response.once("close", disconnect);
   try {
-    const object = await readObject(job.output_path, transfer, request.headers.range);
+    const object = await readObject(job.output_path, transfer, range);
     response.attachment(filename).set("Accept-Ranges", "bytes");
     if (object.length !== undefined) response.set("Content-Length", String(object.length));
     if (object.range) response.status(206).set("Content-Range", object.range);
@@ -393,6 +406,7 @@ const server = app.listen(config.port, config.api.bindHost, () => {
 
 const uploadCleanup = setInterval(() => {
   void purgeExpiredUploads().catch((error: unknown) => console.error("Upload cleanup failed", error));
+  void purgeExpiredSessions().catch((error: unknown) => console.error("Session cleanup failed", error));
 }, 15 * 60_000).unref();
 
 function stop() {

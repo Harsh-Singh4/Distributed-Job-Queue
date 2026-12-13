@@ -18,6 +18,83 @@ const labels = { queued: "Queued", running: "Encoding", succeeded: "Ready", fail
 const priorityLabels = { low: "Low", normal: "Normal", high: "High" };
 let uploadController;
 let submissionKey;
+let isSignedIn = false;
+const authForm = document.querySelector("#auth-form");
+const authPanel = document.querySelector("#auth-panel");
+const authMessage = document.querySelector("#auth-message");
+const signedPanel = document.querySelector("#signed-in");
+const username = document.querySelector("#username");
+const password = document.querySelector("#password");
+const setupCode = document.querySelector("#setup-code");
+const authSubmit = document.querySelector("#auth-submit");
+const setupField = document.querySelector("#setup-field");
+const setupToggle = document.querySelector("#setup-toggle");
+const signOut = document.querySelector("#sign-out");
+
+function accountView(account) {
+  isSignedIn = Boolean(account);
+  authPanel.hidden = isSignedIn;
+  signedPanel.hidden = !isSignedIn;
+  document.querySelector("#signed-user").textContent = account?.username ?? "";
+  if (!isSignedIn) {
+    uploadController?.abort();
+    submissionKey = undefined;
+    jobList.replaceChildren();
+    form.reset();
+    fileName.textContent = "Choose a file";
+    setUploadMessage("");
+    updateUploadControls();
+  }
+}
+
+setupToggle.addEventListener("click", () => {
+  setupField.hidden = !setupField.hidden;
+  setupCode.required = !setupField.hidden;
+  authSubmit.textContent = setupField.hidden ? "Sign in" : "Set password";
+  setupToggle.textContent = setupField.hidden ? "Use a setup code" : "Use an existing password";
+  password.autocomplete = setupField.hidden ? "current-password" : "new-password";
+  authMessage.textContent = "";
+});
+
+authForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  authSubmit.disabled = true;
+  try {
+    const payload = { username: username.value.trim().toLowerCase(), password: password.value };
+    if (!setupField.hidden) payload.code = setupCode.value.trim();
+    const response = await fetch(setupField.hidden ? "/auth/login" : "/auth/enroll", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error((await response.json()).error);
+    authForm.reset();
+    if (!setupField.hidden) setupToggle.click();
+    await refreshSession();
+  } catch (error) {
+    authMessage.textContent = error.message || "Sign-in is unavailable.";
+  } finally {
+    authSubmit.disabled = false;
+  }
+});
+
+signOut.addEventListener("click", async () => {
+  signOut.disabled = true;
+  try {
+    const response = await fetch("/auth/logout", { method: "POST" });
+    if (!response.ok) throw new Error();
+    accountView(null);
+    authMessage.textContent = "";
+  } catch {
+    setUploadMessage("Could not sign out. Try again.", true);
+  } finally {
+    signOut.disabled = false;
+  }
+});
+
+async function refreshSession() {
+  const response = await fetch("/auth/session");
+  if (response.status === 401) accountView(null);
+  else if (response.ok) accountView(await response.json());
+}
 
 function updateUploadControls() {
   const uploading = Boolean(uploadController);
@@ -143,7 +220,13 @@ function renderJobs(jobs) {
 
 async function pollJobs() {
   try {
+    if (!isSignedIn) return;
     const response = await fetch("/jobs");
+    if (response.status === 401) {
+      accountView(null);
+      authMessage.textContent = "Your session expired. Sign in again.";
+      return;
+    }
     if (!response.ok) throw new Error("Job status is unavailable.");
     renderJobs(await response.json());
     queueError.hidden = true;
@@ -155,4 +238,5 @@ async function pollJobs() {
   }
 }
 
+void refreshSession().catch(() => { authMessage.textContent = "Sign-in is unavailable. Reload to try again."; });
 void pollJobs();

@@ -18,7 +18,6 @@ async function uploadJson(url, options) {
 }
 
 export async function uploadVideo(id, file, heights, priority, signal, onProgress) {
-  await uploadJson("/clients", { method: "POST", signal });
   const url = "/uploads/" + id;
   const session = await uploadJson(url, {
     method: "PUT",

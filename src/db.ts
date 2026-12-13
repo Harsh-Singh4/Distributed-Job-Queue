@@ -128,8 +128,12 @@ export async function findJob(id: string, connection: typeof db | PoolClient = d
   return result.rows[0];
 }
 
-export async function recentJobs() {
-  const result = await db.query<Job>("SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT 25");
+export async function recentJobs(clientId?: string, includeLegacy = false) {
+  const result = await db.query<Job>(`
+    SELECT * FROM jobs WHERE $1::text IS NULL OR client_id = $1
+      OR ($2 AND (client_id IS NULL OR client_id NOT LIKE 'account:%'))
+    ORDER BY created_at DESC, id DESC LIMIT 25
+  `, [clientId ?? null, includeLegacy]);
   return result.rows;
 }
 
