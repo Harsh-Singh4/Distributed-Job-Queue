@@ -2,7 +2,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { GetObjectCommand, HeadBucketCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { config } from "./config.ts";
 
 const { bucket, ...clientConfig } = config.s3;
@@ -51,4 +51,19 @@ export async function readObject(key: string, signal?: AbortSignal, range?: stri
 export async function downloadObject(key: string, path: string, signal: AbortSignal) {
   const { body } = await readObject(key, signal);
   await pipeline(body, createWriteStream(path, { flags: "wx" }), { signal });
+}
+
+export async function removeUnreferencedSegments(prefix: string, referenced: Set<string>, signal: AbortSignal) {
+  let continuation: string | undefined;
+  do {
+    const page = await client.send(new ListObjectsV2Command({
+      Bucket: bucket, Prefix: prefix, ContinuationToken: continuation,
+    }), { abortSignal: signal });
+    for (const object of page.Contents ?? []) {
+      if (object.Key && !referenced.has(object.Key)) {
+        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: object.Key }), { abortSignal: signal });
+      }
+    }
+    continuation = page.NextContinuationToken;
+  } while (continuation);
 }

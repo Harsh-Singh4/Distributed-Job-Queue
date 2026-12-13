@@ -3,39 +3,71 @@ import { promisify } from "node:util";
 import { config } from "./config.ts";
 
 const exec = promisify(execFile);
-const inputOptions = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm"];
+export const mediaInput = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm"];
 
 export class InvalidVideo extends Error {}
+
+type VideoStream = {
+  width: number;
+  height: number;
+  r_frame_rate?: string;
+  time_base?: string;
+  color_transfer?: string;
+  side_data_list?: Array<{ rotation?: number }>;
+};
+
+export async function ffprobe(args: string[], signal?: AbortSignal) {
+  const { stdout } = await exec(config.ffprobe, ["-v", "error", ...args], {
+    timeout: 15_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal,
+  });
+  return stdout;
+}
+
+export async function ffmpeg(args: string[], signal?: AbortSignal) {
+  await exec(config.ffmpeg, ["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n", ...args], {
+    windowsHide: true, signal,
+  });
+}
 
 export async function probeVideo(input: string) {
   let stdout: string;
   try {
-    ({ stdout } = await exec(config.ffprobe, [
-      "-v", "error", ...inputOptions,
-      "-select_streams", "V:0", "-show_entries", "stream=width,height",
+    stdout = await ffprobe([
+      ...mediaInput, "-select_streams", "V:0",
+      "-show_entries", "stream=width,height,r_frame_rate,time_base,color_transfer:stream_side_data=rotation:format=start_time",
       "-of", "json", input,
-    ], { timeout: 15_000, windowsHide: true }));
+    ]);
   } catch (error) {
-    if (typeof (error as NodeJS.ErrnoException).code === "string") {
-      throw error;
-    }
+    if (typeof (error as NodeJS.ErrnoException).code === "string") throw error;
     throw new InvalidVideo("This file could not be read as an MP4, MOV, WebM, or MKV video.");
   }
 
-  const { streams } = JSON.parse(stdout) as { streams?: Array<{ width: number; height: number }> };
+  const { streams, format } = JSON.parse(stdout) as {
+    streams?: VideoStream[];
+    format?: { start_time?: string };
+  };
   const video = streams?.[0];
-  if (!video || video.width < 2 || video.height < 2) {
+  if (!video || !Number.isInteger(video.width) || !Number.isInteger(video.height)
+      || video.width < 2 || video.height < 2) {
     throw new InvalidVideo("This file has no usable video track.");
   }
+  const rotation = video.side_data_list?.find((value) => value.rotation !== undefined)?.rotation ?? 0;
+  return {
+    displayHeight: Math.abs(rotation) % 180 === 90 ? video.width : video.height,
+    video,
+    startTime: format?.start_time,
+  };
 }
 
-export async function encode(input: string, output: string, signal?: AbortSignal) {
-  await exec(config.ffmpeg, [
-    "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n",
-    ...inputOptions, "-i", input,
-    "-map", "0:V:0", "-map", "0:a:0?",
-    "-vf", String.raw`scale=-2:min(720\,trunc(ih/2)*2)`,
-    "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-movflags", "+faststart", output,
-  ], { windowsHide: true, signal });
+export function scaleVideo(height: number) {
+  return "scale=-2:min(" + height + "\\,trunc(ih/2)*2)";
+}
+
+export const h264 = ["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"];
+
+export async function encode(input: string, output: string, signal?: AbortSignal, height = 720) {
+  await ffmpeg([
+    ...mediaInput, "-i", input, "-map", "0:V:0", "-map", "0:a:0?",
+    "-vf", scaleVideo(height), ...h264, "-c:a", "aac", "-movflags", "+faststart", output,
+  ], signal);
 }

@@ -38,7 +38,24 @@ try {
       ADD COLUMN IF NOT EXISTS worker_id text,
       ADD COLUMN IF NOT EXISTS lease_token uuid,
       ADD COLUMN IF NOT EXISTS lease_until timestamptz,
-      ADD COLUMN IF NOT EXISTS attempt_count int NOT NULL DEFAULT 0 CHECK (attempt_count >= 0);
+      ADD COLUMN IF NOT EXISTS attempt_count int NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+      ADD COLUMN IF NOT EXISTS upload_id uuid,
+      ADD COLUMN IF NOT EXISTS target_height int NOT NULL DEFAULT 720 CHECK (target_height >= 2),
+      ADD COLUMN IF NOT EXISTS run_kind text NOT NULL DEFAULT 'whole'
+        CHECK (run_kind IN ('whole', 'encode', 'assemble')),
+      ADD COLUMN IF NOT EXISTS segment_plan jsonb,
+      ADD COLUMN IF NOT EXISTS segment_total int NOT NULL DEFAULT 0 CHECK (segment_total >= 0),
+      ADD COLUMN IF NOT EXISTS segments_done int NOT NULL DEFAULT 0 CHECK (segments_done BETWEEN 0 AND segment_total),
+      ADD COLUMN IF NOT EXISTS encoder_fingerprint text;
+
+    CREATE TABLE IF NOT EXISTS job_segments (
+      job_id uuid NOT NULL REFERENCES jobs(id),
+      segment_index int NOT NULL CHECK (segment_index >= 0),
+      object_key text NOT NULL,
+      sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (job_id, segment_index)
+    );
 
     CREATE TABLE IF NOT EXISTS job_attempts (
       lease_token uuid PRIMARY KEY,

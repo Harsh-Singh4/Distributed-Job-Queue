@@ -117,6 +117,50 @@ test("lease ownership, expiration, fencing, and retry run atomically", async () 
     assert.equal(history.rowCount, 1);
     const attempts = await queue.db.query("SELECT state FROM job_attempts WHERE job_id = $1", [failureId]);
     assert.deepEqual(attempts.rows.map((row) => row.state), ["expired", "expired", "expired"]);
+
+    await queue.db.query("UPDATE jobs SET available_at = clock_timestamp() + interval '1 hour' WHERE id = $1", [failureId]);
+    const upload = randomUUID();
+    const [low, high] = await queue.enqueueRenditions(upload, "renditions.mp4", "shared-input", [360, 720], {
+      profile: "cfr-h264-v1", numerator: 30, denominator: 1, frames: 60, framesPerSegment: 30,
+    });
+    assert.deepEqual([low.target_height, high.target_height], [360, 720]);
+    assert.equal(low.input_path, high.input_path);
+    const lowClaim = await queue.claimJob("encoder-a");
+    const firstHigh = await queue.claimJob("encoder-a");
+    assert.ok(lowClaim && firstHigh);
+    assert.equal(lowClaim.id, low.id);
+    assert.equal(firstHigh.id, high.id);
+    const segment0 = { segment_index: 0, object_key: "segment-first.mp4", sha256: "a".repeat(64) };
+    const segment1 = { segment_index: 1, object_key: "segment-second.mp4", sha256: "b".repeat(64) };
+    assert.equal(await queue.commitCheckpoint(firstHigh, segment1, "encoder-a"), undefined, "reject a gap");
+    assert.equal(await queue.commitCheckpoint(firstHigh, segment0, "encoder-a"), "encode");
+    await queue.db.query("UPDATE jobs SET lease_until = clock_timestamp() WHERE id = $1", [high.id]);
+    assert.equal(await queue.reapExpiredJobs(), 1);
+    await queue.db.query("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", [high.id]);
+    assert.equal(await queue.claimJob("encoder-b"), undefined, "keep the checkpoint encoder pinned");
+    const resumed = await queue.claimJob("encoder-a");
+    assert.ok(resumed);
+    assert.equal(resumed.id, high.id);
+    assert.equal(resumed.segments_done, 1);
+    assert.equal(await queue.commitCheckpoint(firstHigh, segment1, "encoder-a"), undefined, "fence old checkpoint writes");
+    assert.equal(await queue.commitCheckpoint(resumed, segment1, "encoder-a"), "assemble");
+    const pendingAssembly = await queue.findJob(high.id);
+    assert.equal(pendingAssembly?.state, "queued");
+    assert.equal(pendingAssembly?.attempt_count, 0);
+    const assembly = await queue.claimJob("encoder-b");
+    assert.ok(assembly);
+    assert.equal(assembly.id, high.id);
+    assert.equal(assembly.run_kind, "assemble");
+    assert.equal(await queue.finishJob(assembly, { state: "failed", error: "temporary read failure", retryable: true }), true);
+    assert.deepEqual(await queue.readCheckpoints(high.id), [segment0, segment1]);
+    await queue.db.query("UPDATE jobs SET available_at = clock_timestamp() WHERE id = $1", [high.id]);
+    const assemblyRetry = await queue.claimJob("encoder-b");
+    assert.ok(assemblyRetry);
+    assert.equal(assemblyRetry.run_kind, "assemble");
+    assert.equal(assemblyRetry.attempt_count, 2);
+    assert.equal(await queue.finishJob(assemblyRetry, { state: "succeeded", output: "verified.mp4" }), true);
+    assert.equal((await queue.findJob(high.id))?.state, "succeeded");
+    assert.equal((await queue.findJob(low.id))?.segments_done, 0);
   } finally {
     await queue?.db.end();
     await admin.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");

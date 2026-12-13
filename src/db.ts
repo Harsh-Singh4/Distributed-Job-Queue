@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool, type QueryResultRow } from "pg";
 import { config } from "./config.ts";
+import { segmentCount, type SegmentPlan } from "./segments.ts";
 
 export type JobState = "queued" | "running" | "succeeded" | "failed";
 
@@ -12,6 +13,13 @@ export type Job = {
   output_path: string | null;
   storage_backend: "local" | "s3";
   preset: string;
+  upload_id: string | null;
+  target_height: number;
+  run_kind: "whole" | "encode" | "assemble";
+  segment_plan: SegmentPlan | null;
+  segment_total: number;
+  segments_done: number;
+  encoder_fingerprint: string | null;
   state: JobState;
   created_at: Date;
   started_at: Date | null;
@@ -34,7 +42,7 @@ export const db = new Pool({
 db.on("error", (error) => console.error("Idle database connection failed", error.message));
 
 // Each call runs one complete database transaction without file or network work.
-async function queueQuery<T extends QueryResultRow>(sql: string, args: (string | number | boolean | null)[]) {
+async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[]) {
   for (let retry = 0; ; retry++) {
     try {
       return await db.query<T>(sql, args);
@@ -46,12 +54,28 @@ async function queueQuery<T extends QueryResultRow>(sql: string, args: (string |
   }
 }
 
-export async function enqueue(id: string, fileName: string, inputKey: string) {
+export async function enqueueRenditions(
+  uploadId: string, fileName: string, inputKey: string, heights: number[], plan: SegmentPlan | null,
+) {
   const result = await queueQuery<Job>(
-    "INSERT INTO jobs (id, file_name, input_path, storage_backend) VALUES ($1, $2, $3, 's3') RETURNING *",
-    [id, fileName, inputKey],
+    `INSERT INTO jobs (
+       id, upload_id, file_name, input_path, storage_backend, preset, created_at,
+       target_height, run_kind, segment_plan, segment_total
+     )
+     SELECT id, $1, $2, $3, 's3', 'mp4-' || height,
+            clock_timestamp() + ord * interval '1 microsecond',
+            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7
+     FROM unnest($4::uuid[], $5::int[]) WITH ORDINALITY AS renditions(id, height, ord)
+     RETURNING *`,
+    [uploadId, fileName, inputKey, heights.map((_, i) => i === 0 ? uploadId : randomUUID()), heights,
+      plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan)],
   );
-  return result.rows[0];
+  const byHeight = new Map(result.rows.map((job) => [job.target_height, job]));
+  return heights.map((height) => byHeight.get(height)!);
+}
+
+export async function enqueue(id: string, fileName: string, inputKey: string) {
+  return (await enqueueRenditions(id, fileName, inputKey, [720], null))[0];
 }
 
 export async function findJob(id: string) {
@@ -64,12 +88,14 @@ export async function recentJobs() {
   return result.rows;
 }
 
-export async function claimJob() {
+export async function claimJob(encoderFingerprint?: string) {
   const result = await queueQuery<Claim>(`
     WITH candidate AS (
       SELECT id FROM jobs
       WHERE state = 'queued' AND available_at <= clock_timestamp() AND attempt_count < $1
         AND ($2::boolean OR storage_backend = 's3')
+        AND (run_kind <> 'encode' OR ($6::text IS NOT NULL
+          AND (encoder_fingerprint IS NULL OR encoder_fingerprint = $6)))
       ORDER BY created_at, id
       LIMIT 1 FOR UPDATE SKIP LOCKED
     ), claimed AS (
@@ -85,7 +111,7 @@ export async function claimJob() {
       SELECT id, lease_token, worker_id, started_at FROM claimed
     )
     SELECT * FROM claimed
-  `, [config.maxAttempts, config.localJobs, config.workerId, randomUUID(), config.leaseMs]);
+  `, [config.maxAttempts, config.localJobs, config.workerId, randomUUID(), config.leaseMs, encoderFingerprint ?? null]);
   return result.rows[0];
 }
 
@@ -162,6 +188,73 @@ export async function finishJob(claim: Claim, outcome: JobOutcome) {
   return result.rowCount === 1;
 }
 
+export type Checkpoint = { segment_index: number; object_key: string; sha256: string };
+
+export async function readCheckpoints(id: string) {
+  const result = await db.query<Checkpoint>(
+    "SELECT segment_index, object_key, sha256 FROM job_segments WHERE job_id = $1 ORDER BY segment_index",
+    [id],
+  );
+  return result.rows;
+}
+
+export async function retiredAttempts(id: string) {
+  const result = await db.query<{ lease_token: string }>(
+    "SELECT lease_token FROM job_attempts WHERE job_id = $1 AND state IN ('failed', 'expired')",
+    [id],
+  );
+  return result.rows.map(({ lease_token }) => lease_token);
+}
+
+export async function commitCheckpoint(claim: Claim, checkpoint: Checkpoint, fingerprint: string) {
+  try {
+    const result = await queueQuery<{ run_kind: "encode" | "assemble" }>(`
+      WITH locked AS MATERIALIZED (
+        SELECT id, lease_until, segments_done, segment_total, encoder_fingerprint FROM jobs
+        WHERE id = $1 AND state = 'running' AND lease_token = $2 AND run_kind = 'encode'
+        FOR UPDATE
+      ), saved AS (
+        INSERT INTO job_segments (job_id, segment_index, object_key, sha256)
+        SELECT id, $3, $4, $5 FROM locked
+        WHERE lease_until > clock_timestamp() AND segments_done = $3 AND $3 < segment_total
+          AND (encoder_fingerprint IS NULL OR encoder_fingerprint = $6)
+        ON CONFLICT (job_id, segment_index) DO NOTHING
+        RETURNING job_id
+      ), advanced AS (
+        UPDATE jobs
+        SET segments_done = segments_done + 1, encoder_fingerprint = $6,
+            run_kind = CASE WHEN segments_done + 1 = segment_total THEN 'assemble' ELSE 'encode' END,
+            state = CASE WHEN segments_done + 1 = segment_total THEN 'queued' ELSE 'running' END,
+            available_at = CASE WHEN segments_done + 1 = segment_total THEN clock_timestamp() ELSE available_at END,
+            attempt_count = CASE WHEN segments_done + 1 = segment_total THEN 0 ELSE attempt_count END,
+            lease_token = CASE WHEN segments_done + 1 = segment_total THEN NULL ELSE lease_token END,
+            lease_until = CASE WHEN segments_done + 1 = segment_total THEN NULL ELSE lease_until END
+        FROM saved WHERE jobs.id = saved.job_id
+        RETURNING jobs.id, jobs.run_kind
+      ), settled AS (
+        UPDATE job_attempts
+        SET state = 'succeeded', finished_at = clock_timestamp()
+        FROM advanced
+        WHERE job_attempts.job_id = advanced.id AND lease_token = $2 AND advanced.run_kind = 'assemble'
+      )
+      SELECT run_kind FROM advanced
+    `, [claim.id, claim.lease_token, checkpoint.segment_index, checkpoint.object_key, checkpoint.sha256, fingerprint]);
+    return result.rows[0]?.run_kind;
+  } catch (error) {
+    // The commit may have succeeded before the worker lost the database reply.
+    const result = await db.query<Checkpoint>(
+      "SELECT segment_index, object_key, sha256 FROM job_segments WHERE job_id = $1 AND segment_index = $2",
+      [claim.id, checkpoint.segment_index],
+    );
+    const saved = result.rows[0];
+    if (saved?.object_key === checkpoint.object_key && saved.sha256 === checkpoint.sha256) {
+      return checkpoint.segment_index + 1 === claim.segment_total ? "assemble" : "encode";
+    }
+    if (saved) return undefined;
+    throw error;
+  }
+}
+
 export async function retryJob(id: string) {
   const result = await queueQuery<Job>(`
     UPDATE jobs
@@ -178,6 +271,11 @@ export function publicJob(job: Job) {
     id: job.id,
     fileName: job.file_name,
     preset: job.preset,
+    uploadId: job.upload_id,
+    targetHeight: job.target_height,
+    phase: job.run_kind,
+    segmentsDone: job.segments_done,
+    segmentTotal: job.segment_total,
     state: job.state,
     error: job.last_error,
     createdAt: job.created_at,

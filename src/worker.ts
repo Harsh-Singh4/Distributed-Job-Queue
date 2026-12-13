@@ -1,4 +1,4 @@
-import { mkdtemp, rename, rm, rmdir } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,6 +7,8 @@ import {
   claimJob, db, finishJob, reapExpiredJobs, renewLease, type Claim, type JobOutcome,
 } from "./db.ts";
 import { encode } from "./media.ts";
+import { checkpointRendition, finalizeRendition } from "./rendition.ts";
+import { encoderFingerprint, InvalidSegment } from "./segments.ts";
 import { downloadObject, uploadObject } from "./storage.ts";
 
 let stopping = false;
@@ -67,6 +69,7 @@ function trackLease(claim: Claim, requestedAt: number) {
 function outcomeForError(error: unknown, stage: string, input: string, output: string): JobOutcome {
   const failure = error as { code?: string | number; stderr?: string };
   const stderr = failure.stderr?.trim();
+  if (error instanceof InvalidSegment) return { state: "failed", retryable: false, error: error.message };
   const encoderRejectedMedia =
     stage === "encoding" && typeof failure.code === "number" && !/no space left|input\/output error/i.test(stderr ?? "");
   return {
@@ -78,7 +81,7 @@ function outcomeForError(error: unknown, stage: string, input: string, output: s
   };
 }
 
-async function processJob(claim: Claim, requestedAt: number) {
+async function processJob(claim: Claim, requestedAt: number, fingerprint: string) {
   const lease = trackLease(claim, requestedAt);
   const { signal } = lease;
   let directory: string | undefined;
@@ -102,8 +105,19 @@ async function processJob(claim: Claim, requestedAt: number) {
         await downloadObject(claim.input_path, input, signal);
       }
 
-      stage = "encoding";
-      await encode(input, encoded, signal);
+      if (claim.run_kind === "encode") {
+        stage = "checkpointing";
+        await checkpointRendition(claim, input, encoded, fingerprint, signal);
+        return;
+      }
+
+      if (claim.run_kind === "assemble") {
+        stage = "assembling";
+        await finalizeRendition(claim, input, directory, encoded, signal);
+      } else {
+        stage = "encoding";
+        await encode(input, encoded, signal, claim.target_height);
+      }
       signal.throwIfAborted();
 
       stage = "publishing";
@@ -134,8 +148,7 @@ async function processJob(claim: Claim, requestedAt: number) {
     await lease.close();
     if (directory) {
       try {
-        await Promise.all([rm(downloaded, { force: true }), rm(encoded, { force: true })]);
-        await rmdir(directory);
+        await rm(directory, { recursive: true, force: true });
       } catch (error) {
         console.error("Could not clean up worker scratch space", error);
       }
@@ -145,14 +158,15 @@ async function processJob(claim: Claim, requestedAt: number) {
 
 try {
   await prepareStorage();
+  const fingerprint = await encoderFingerprint();
   console.log(config.workerId + " started with one encoding slot.");
   while (!stopping) {
     try {
       await reapExpiredJobs();
       const requestedAt = performance.now();
-      const job = await claimJob();
+      const job = await claimJob(fingerprint);
       if (job) {
-        await processJob(job, requestedAt);
+        await processJob(job, requestedAt, fingerprint);
       } else {
         await delay(500);
       }

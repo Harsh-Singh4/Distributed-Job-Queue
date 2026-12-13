@@ -1,6 +1,7 @@
 const form = document.querySelector("#upload-form");
 const fileInput = document.querySelector("#video");
 const fileName = document.querySelector("#file-name");
+const outputSizes = Array.from(form.querySelectorAll(".output-height"));
 const submit = document.querySelector("#submit");
 const uploadMessage = document.querySelector("#upload-message");
 const queueError = document.querySelector("#queue-error");
@@ -12,9 +13,9 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", tim
 const labels = { queued: "Queued", running: "Encoding", succeeded: "Ready", failed: "Failed" };
 let uploading = false;
 
-fileInput.addEventListener("change", () => {
+form.addEventListener("change", () => {
   fileName.textContent = fileInput.files[0]?.name ?? "Choose a file";
-  submit.disabled = uploading || fileInput.files.length === 0;
+  submit.disabled = uploading || fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
 });
 
 form.addEventListener("submit", async (event) => {
@@ -22,9 +23,11 @@ form.addEventListener("submit", async (event) => {
   if (uploading || fileInput.files.length !== 1) return;
 
   const formData = new FormData(form);
+  formData.set("heights", outputSizes.filter((input) => input.checked).map((input) => input.value).join(","));
   uploading = true;
   submit.disabled = true;
   fileInput.disabled = true;
+  for (const input of outputSizes) input.disabled = true;
   setUploadMessage("Uploading and checking the video…");
   try {
     const response = await fetch("/jobs", { method: "POST", body: formData });
@@ -32,13 +35,15 @@ form.addEventListener("submit", async (event) => {
     if (!response.ok) throw new Error(result.error ?? "Upload failed.");
     form.reset();
     fileName.textContent = "Choose a file";
-    setUploadMessage("Video queued.");
+    const count = result.renditions?.length ?? 1;
+    setUploadMessage(count === 1 ? "Video queued." : count + " output sizes queued.");
   } catch (error) {
     setUploadMessage(error.message || "Upload failed.", true);
   } finally {
     uploading = false;
     fileInput.disabled = false;
-    submit.disabled = fileInput.files.length === 0;
+    for (const input of outputSizes) input.disabled = false;
+    submit.disabled = fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
   }
 });
 
@@ -78,19 +83,22 @@ function renderJobs(jobs) {
     row.dataset.id = job.id;
     existing.delete(job.id);
     const meta = [dateFormat.format(new Date(job.createdAt))];
-    if (job.attemptCount > 0) meta.push("Attempt " + job.attemptCount);
+    if (job.segmentTotal) meta.push(job.segmentsDone + "/" + job.segmentTotal + " segments saved");
+    if (!job.segmentTotal && job.uploadId) meta.push("Whole-file conversion");
+    if (job.attemptCount > 0) meta.push((job.phase === "assemble" ? "Assembly attempt " : "Attempt ") + job.attemptCount);
     if (job.workerId && job.state !== "queued") meta.push(job.workerId);
     const details = meta.join(" · ");
     if (row.querySelector(".job-time").textContent !== details) {
       row.querySelector(".job-time").textContent = details;
     }
 
-    if (row.dataset.state !== job.state) {
-      row.dataset.state = job.state;
-      row.querySelector("h3").textContent = job.fileName;
+    const view = job.state + ":" + job.phase;
+    if (row.dataset.view !== view) {
+      row.dataset.view = view;
+      row.querySelector("h3").textContent = job.fileName + (job.uploadId ? " · " + job.targetHeight + "p" : "");
       const status = row.querySelector(".status");
       status.dataset.state = job.state;
-      status.textContent = labels[job.state];
+      status.textContent = job.state === "running" && job.phase === "assemble" ? "Assembling" : labels[job.state];
       const error = row.querySelector(".job-error");
       error.textContent = job.error ?? "";
       error.hidden = !job.error || job.state === "running";

@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler } from "express";
 import multer from "multer";
 import { config, prepareStorage } from "./config.ts";
-import { db, enqueue, findJob, publicJob, recentJobs, retryJob } from "./db.ts";
+import { db, enqueueRenditions, findJob, publicJob, recentJobs, retryJob } from "./db.ts";
 import { InvalidVideo, probeVideo } from "./media.ts";
+import { planSegments } from "./segments.ts";
 import { readObject, uploadObject } from "./storage.ts";
 
 await prepareStorage();
@@ -16,7 +17,7 @@ const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 const upload = multer({
   dest: config.paths.incoming,
-  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 0 },
+  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 1, fieldSize: 64 },
 });
 
 app.use("/jobs", (_request, response, next) => {
@@ -34,10 +35,21 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
   const id = randomUUID();
   const inputKey = "inputs/" + id;
   try {
-    await probeVideo(file.path);
+    const field: unknown = request.body?.heights;
+    const requested = field === undefined ? ["720"] : typeof field === "string" ? field.split(",") : [];
+    if (requested.length === 0 || requested.length > 4 || requested.some((value) => !/^(360|480|720|1080)$/.test(value))) {
+      response.status(400).json({ error: "Choose at least one output height from 360p, 480p, 720p, and 1080p." });
+      return;
+    }
+
+    const source = await probeVideo(file.path);
+    const sourceHeight = Math.floor(source.displayHeight / 2) * 2;
+    const heights = [...new Set(requested.map((value) => Math.min(Number(value), sourceHeight)))].sort((a, b) => a - b);
+    const plan = await planSegments(file.path, source);
     await uploadObject(inputKey, file.path, "application/octet-stream", AbortSignal.timeout(120_000));
-    const job = await enqueue(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputKey);
-    response.location("/jobs/" + id).status(202).json(publicJob(job));
+    const jobs = await enqueueRenditions(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputKey, heights, plan);
+    const renditions = jobs.map(publicJob);
+    response.location("/jobs/" + id).status(202).json({ ...renditions[0], renditions });
   } finally {
     await rm(file.path, { force: true }).catch((error: unknown) => {
       console.error("Could not clean up temporary upload", error);
@@ -84,7 +96,7 @@ app.get("/jobs/:id/output", async (request, response, next) => {
     return;
   }
 
-  const filename = "video-" + job.id.slice(0, 8) + ".mp4";
+  const filename = "video-" + job.id.slice(0, 8) + (job.upload_id ? "-" + job.target_height + "p" : "") + ".mp4";
   if (job.storage_backend === "local") {
     response.download(job.output_path, filename, (error) => {
       if (error) next(error);

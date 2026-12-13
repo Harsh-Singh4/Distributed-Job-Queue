@@ -67,6 +67,17 @@ small, .job-time, #queue-count, .empty { color: #475f5a; font-size: .875rem; }
 
 .upload-actions, .jobs-header, .job-actions { display: flex; align-items: center; gap: 12px; }
 .upload-actions { flex-wrap: wrap; }
+.sizes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 0;
+}
+.sizes legend { padding: 0; margin-bottom: 4px; font-weight: 650; font-size: .9rem; }
+.sizes label { display: inline-flex; gap: 4px; align-items: center; font-size: .9rem; }
+.sizes input { accent-color: #145e55; }
 
 button, .download {
   font: inherit;

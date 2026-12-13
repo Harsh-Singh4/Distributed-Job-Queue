@@ -87,3 +87,27 @@ Production or multi-machine workers use the same image with `DATABASE_URL`, `S3_
 The default lease is 60 seconds, with renewal every 15 seconds. Transient failures and expired claims use bounded backoff and a three-attempt limit. **Retry** on a failed job grants a new attempt budget and keeps the earlier attempt history. The current lease is checked before PostgreSQL publishes an output.
 
 Run `npm.cmd run test:leases` with the database and bucket up. The test uses a temporary database schema to check concurrent claims, concurrent recovery, stale renewals and publication, lease expiry during a row-lock wait, and the attempt limit.
+
+## Stage 4 — Durable checkpoints and output sizes
+
+Select one or more output heights from 360p, 480p, 720p, and 1080p. The API saves the source once and creates an independently claimable task for each distinct size that fits it. Each rendition shows its own progress, retry control, and MP4 download.
+
+### How recovery works
+
+- For verified constant-frame-rate sources with a compatible timeline, the API records an immutable frame plan. Workers encode about 30 seconds per segment under `cfr-h264-v1`, with the FFmpeg build fingerprint pinned at the first checkpoint.
+- The worker uploads a segment under its attempt key. PostgreSQL commits the segment index, key, and SHA-256 only under a valid lease. A new worker skips committed ranges. It can clean up unreferenced keys from attempts that have already lost ownership.
+- The final checkpoint queues assembly in the same database transaction. Assembly checks the saved segments, joins them in order, muxes a continuous audio track from the source, and validates the completed MP4 before publishing it. An assembly retry reuses the saved segments.
+- Inputs with variable or unverified timestamps use the existing whole-file pipeline, which the page labels explicitly. For checkpointed inputs the decoder reads the source prefix to cut exact frame ranges. The worker only encodes missing ranges.
+
+Keep worker builds compatible while a rendition is in progress. A worker with a different encoder fingerprint cannot append to its checkpoint manifest.
+
+### Stage 4 exit check
+
+Use the [Stage 3 startup commands](#run-two-isolated-workers) to rebuild the workers and migrate PostgreSQL. The following sequence makes the crash test repeatable.
+
+1. Stop `worker-b`, then upload `load-1080p-3min.mp4` with **360p** and **720p** selected.
+2. Wait for the 360p download to show **Ready** and the 720p task to start encoding. Start `worker-b` again.
+3. When the 720p task has **3/6 segments saved**, kill its owner, `worker-a`. The 360p download should still open.
+4. After the lease expires, watch `worker-b` resume the 720p rendition from its fourth segment. Confirm the resulting MP4 plays through the joins. Restart `worker-a`.
+
+Run `npm.cmd run test:media` for the portrait, variable-frame-rate, and audio-sync fixtures. Run `npm.cmd run test:leases` to verify fenced checkpoint writes and assembly retries.
