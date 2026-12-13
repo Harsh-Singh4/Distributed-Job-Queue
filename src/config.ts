@@ -7,24 +7,24 @@ if (existsSync(".env")) {
   process.loadEnvFile(".env");
 }
 
-function positiveInteger(name: string, defaultValue: number) {
+function integerSetting(name: string, defaultValue: number, minimum = 1) {
   const value = Number(process.env[name] ?? defaultValue);
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(name + " must be a positive integer.");
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(name + " must be an integer of at least " + minimum + ".");
   }
   return value;
 }
 
 const root = resolve(process.env.DATA_DIR ?? ".data");
-const leaseMs = positiveInteger("QUEUE_LEASE_MS", 60_000);
-const heartbeatMs = positiveInteger("QUEUE_HEARTBEAT_MS", 15_000);
+const leaseMs = integerSetting("QUEUE_LEASE_MS", 60_000);
+const heartbeatMs = integerSetting("QUEUE_HEARTBEAT_MS", 15_000);
 
 if (heartbeatMs * 2 >= leaseMs) {
   throw new Error("QUEUE_HEARTBEAT_MS must be less than half of QUEUE_LEASE_MS.");
 }
 
 export const config = {
-  port: positiveInteger("PORT", 3000),
+  port: integerSetting("PORT", 3000),
   databaseUrl:
     process.env.DATABASE_URL ?? "postgresql://video_queue:video_queue@127.0.0.1:5433/video_queue",
   ffmpeg: process.env.FFMPEG_PATH ?? "ffmpeg",
@@ -34,9 +34,13 @@ export const config = {
   localJobs: process.env.QUEUE_LOCAL_JOBS !== "false",
   leaseMs,
   heartbeatMs,
-  maxAttempts: positiveInteger("QUEUE_MAX_ATTEMPTS", 3),
+  maxAttempts: integerSetting("QUEUE_MAX_ATTEMPTS", 3),
   queueAging: process.env.QUEUE_AGING_ENABLED !== "false",
-  overdueAfterMs: positiveInteger("QUEUE_OVERDUE_AFTER_MS", 300_000),
+  overdueAfterMs: integerSetting("QUEUE_OVERDUE_AFTER_MS", 300_000),
+  sourceCache: {
+    directory: resolve(process.env.SOURCE_CACHE_DIR ?? resolve(root, "source-cache")),
+    maxBytes: integerSetting("SOURCE_CACHE_MAX_BYTES", 0, 0),
+  },
   s3: {
     endpoint: process.env.S3_ENDPOINT ?? "http://127.0.0.1:8333",
     region: process.env.S3_REGION ?? "us-east-1",

@@ -20,7 +20,9 @@ export async function checkBucket() {
   });
 }
 
-export async function uploadObject(key: string, path: string, contentType: string, signal?: AbortSignal) {
+export async function uploadObject(
+  key: string, path: string, contentType: string, signal?: AbortSignal, metadata?: Record<string, string>,
+) {
   const size = (await stat(path)).size;
   const body = createReadStream(path);
   try {
@@ -30,6 +32,7 @@ export async function uploadObject(key: string, path: string, contentType: strin
       Body: body,
       ContentLength: size,
       ContentType: contentType,
+      Metadata: metadata,
     }), { abortSignal: signal });
   } finally {
     body.destroy();
@@ -49,12 +52,13 @@ export async function readObject(key: string, signal?: AbortSignal, range?: stri
   if (!(result.Body instanceof Readable)) {
     throw new Error("The object store returned no readable body.");
   }
-  return { body: result.Body, length: result.ContentLength, range: result.ContentRange };
+  return { body: result.Body, length: result.ContentLength, range: result.ContentRange, sha256: result.Metadata?.sha256 };
 }
 
 export async function downloadObject(key: string, path: string, signal: AbortSignal) {
-  const { body } = await readObject(key, signal);
+  const { body, length, sha256 } = await readObject(key, signal);
   await pipeline(body, createWriteStream(path, { flags: "wx" }), { signal });
+  return { length, sha256 };
 }
 
 export async function removeUnreferencedSegments(prefix: string, referenced: Set<string>, signal: AbortSignal) {

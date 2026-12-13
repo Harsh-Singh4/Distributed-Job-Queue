@@ -9,6 +9,7 @@ import {
 import { encode } from "./media.ts";
 import { checkpointRendition, finalizeRendition } from "./rendition.ts";
 import { encoderFingerprint, InvalidSegment } from "./segments.ts";
+import { openSourceCache } from "./source-cache.ts";
 import { downloadObject, uploadObject } from "./storage.ts";
 
 let stopping = false;
@@ -81,6 +82,11 @@ function outcomeForError(error: unknown, stage: string, input: string, output: s
   };
 }
 
+const sourceCache = await openSourceCache(config.sourceCache.directory, config.sourceCache.maxBytes).catch((error: unknown) => {
+  console.warn("Source cache unavailable. Using worker scratch space.", error);
+  return undefined;
+});
+
 async function processJob(claim: Claim, requestedAt: number, fingerprint: string) {
   const lease = trackLease(claim, requestedAt);
   const { signal } = lease;
@@ -104,8 +110,12 @@ async function processJob(claim: Claim, requestedAt: number, fingerprint: string
 
       if (claim.storage_backend === "s3") {
         stage = "downloading";
-        input = downloaded;
-        await downloadObject(claim.input_path, input, signal);
+        if (sourceCache) {
+          input = await sourceCache.get(claim.input_path, downloaded, signal);
+        } else {
+          input = downloaded;
+          await downloadObject(claim.input_path, input, signal);
+        }
       }
 
       if (claim.run_kind === "encode") {

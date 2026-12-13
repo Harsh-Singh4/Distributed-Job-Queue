@@ -148,3 +148,19 @@ API clients can send a random `Idempotency-Key` header with `POST /jobs`. Reuse 
 PostgreSQL stores the key, request fingerprint, and all rendition jobs in one transaction. A retry still sends the file to the API so it can verify the fingerprint. The local app has a shared key namespace because it has no user accounts. Run `npm.cmd run db:setup` before starting the updated API against an existing database.
 
 The live check sent the same short 1080p fixture twice with 360p selected. The previous release created two jobs. Stage 6 returned the same ID twice and created one job. Two simultaneous requests for 360p and 720p also returned the same pair of IDs. With PostgreSQL and storage running, `npm.cmd run test:submissions` checks concurrent insertion and rollback in an isolated schema.
+
+### Reuse source downloads on each worker
+
+Workers cache source videos by their immutable object keys. Encoding multiple sizes and assembling their outputs can reuse the same local file. On each hit the worker checks the cached SHA-256. On a miss it checks the downloaded size and, for new uploads, the SHA-256 recorded by the API. The cache evicts the least recently used sources to stay within its byte limit. A source larger than the limit uses ordinary job scratch space.
+
+Compose enables 1 GiB per worker by default. Set `SOURCE_CACHE_MAX_BYTES=0` to disable it. A worker started directly with Node defaults to disabled. To enable it on a server, set a positive byte limit and point `SOURCE_CACHE_DIR` at a directory on local SSD space dedicated to that worker. Each worker starts with a cold cache.
+
+To see the cache in action, rebuild the worker image and run one worker. Submit the 66-second 1080p fixture with 360p and 720p selected, then check the worker logs for one `Downloaded source` and three `Source cache hit` entries for the upload. Run `npm.cmd run test:cache` to verify eviction, checksum failures, and oversized-source handling.
+
+The live benchmark counted completed SeaweedFS GETs for the source file. Both cached runs produced MP4s that matched the baseline byte for byte at both resolutions.
+
+| Setup | Source downloads | Source bytes fetched |
+| --- | ---: | ---: |
+| One worker, cache off | 4 | 376,040,076 |
+| One worker, cache on | 1 | 94,010,019 |
+| Two workers, cache on | 2 | 188,020,038 |
