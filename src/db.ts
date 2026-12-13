@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { Pool, type QueryResultRow } from "pg";
+import { Pool, type PoolClient, type QueryResultRow } from "pg";
 import { config } from "./config.ts";
 import { segmentCount, type SegmentPlan } from "./segments.ts";
 
@@ -13,6 +13,8 @@ export type Job = {
   file_name: string;
   input_path: string;
   input_sha256: string | null;
+  client_id: string | null;
+  source_bytes: number | null;
   output_path: string | null;
   storage_backend: "local" | "s3";
   preset: string;
@@ -52,7 +54,8 @@ export const db = new Pool({
 db.on("error", (error) => console.error("Idle database connection failed", error.message));
 
 // Each call runs one complete database transaction without file or network work.
-async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[]) {
+async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[], connection?: PoolClient) {
+  if (connection) return connection.query<T>(sql, args);
   for (let retry = 0; ; retry++) {
     try {
       return await db.query<T>(sql, args);
@@ -68,12 +71,14 @@ export async function enqueueRenditions(
   uploadId: string, fileName: string, inputKey: string, heights: number[], plan: SegmentPlan | null,
   priority: JobPriority = "normal", submission?: { key: string; fingerprint: string },
   multipart?: { id: string; sha256: string },
+  admission?: { clientId: string; bytes: number; connection: PoolClient },
 ) {
   // A conflicting key skips the entire insert. A separate lookup can then see the winner.
   const result = await queueQuery<Job>(
     `WITH ready_upload AS (
-       UPDATE multipart_uploads SET state = 'queued'
+       UPDATE multipart_uploads SET state = 'queued', client_id = COALESCE(client_id, $13::text)
        WHERE id = $12::uuid AND source_id = $1::uuid AND state = 'pending' AND expires_at > clock_timestamp()
+         AND ($13::text IS NULL OR client_id IS NULL OR client_id = $13::text)
        RETURNING id
      ), registered AS (
        INSERT INTO job_submissions (submission_key, request_fingerprint, upload_id)
@@ -84,25 +89,27 @@ export async function enqueueRenditions(
      )
      INSERT INTO jobs (
        id, upload_id, file_name, input_path, storage_backend, preset, created_at,
-       target_height, run_kind, segment_plan, segment_total, priority, input_sha256
+       target_height, run_kind, segment_plan, segment_total, priority, input_sha256, client_id, source_bytes
      )
      SELECT id, $1, $2, $3, 's3', 'mp4-' || height,
             clock_timestamp() + ord * interval '1 microsecond',
-            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8, $11
+            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8, $11, $13, $14
      FROM unnest($4::uuid[], $5::int[]) WITH ORDINALITY AS renditions(id, height, ord)
      WHERE $9::text IS NULL OR EXISTS (SELECT 1 FROM registered)
      RETURNING *`,
     [uploadId, fileName, inputKey, heights.map((_, i) => i === 0 ? uploadId : randomUUID()), heights,
       plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan), priorities.indexOf(priority),
-      submission?.key ?? null, submission?.fingerprint ?? null, multipart?.sha256 ?? null, multipart?.id ?? null],
+      submission?.key ?? null, submission?.fingerprint ?? null, multipart?.sha256 ?? null, multipart?.id ?? null,
+      admission?.clientId ?? null, admission?.bytes ?? null],
+    admission?.connection,
   );
   if (result.rows.length === 0) return [];
   const byHeight = new Map(result.rows.map((job) => [job.target_height, job]));
   return heights.map((height) => byHeight.get(height)!);
 }
 
-export async function findSubmission(key: string) {
-  const { rows } = await db.query<Job & { request_fingerprint: string }>(`
+export async function findSubmission(key: string, connection: typeof db | PoolClient = db) {
+  const { rows } = await connection.query<Job & { request_fingerprint: string }>(`
     SELECT jobs.*, submission.request_fingerprint
     FROM job_submissions AS submission
     JOIN jobs ON jobs.upload_id = submission.upload_id
@@ -116,8 +123,8 @@ export async function enqueue(id: string, fileName: string, inputKey: string) {
   return (await enqueueRenditions(id, fileName, inputKey, [720], null))[0];
 }
 
-export async function findJob(id: string) {
-  const result = await db.query<Job>("SELECT * FROM jobs WHERE id = $1", [id]);
+export async function findJob(id: string, connection: typeof db | PoolClient = db) {
+  const result = await connection.query<Job>("SELECT * FROM jobs WHERE id = $1", [id]);
   return result.rows[0];
 }
 
@@ -345,14 +352,14 @@ export async function commitCheckpoint(claim: Claim, checkpoint: Checkpoint, fin
   }
 }
 
-export async function retryJob(id: string) {
+export async function retryJob(id: string, connection?: PoolClient) {
   const result = await queueQuery<Job>(`
     UPDATE jobs
     SET state = 'queued', available_at = clock_timestamp(), attempt_count = 0,
         worker_id = NULL, started_at = NULL, finished_at = NULL, last_error = NULL
     WHERE id = $1 AND state = 'failed'
     RETURNING *
-  `, [id]);
+  `, [id], connection);
   return result.rows[0];
 }
 

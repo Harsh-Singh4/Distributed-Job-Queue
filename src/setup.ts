@@ -42,6 +42,8 @@ try {
       ADD COLUMN IF NOT EXISTS attempt_count int NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
       ADD COLUMN IF NOT EXISTS upload_id uuid,
       ADD COLUMN IF NOT EXISTS input_sha256 text CHECK (input_sha256 ~ '^[0-9a-f]{64}$'),
+      ADD COLUMN IF NOT EXISTS client_id text,
+      ADD COLUMN IF NOT EXISTS source_bytes integer CHECK (source_bytes > 0),
       ADD COLUMN IF NOT EXISTS target_height int NOT NULL DEFAULT 720 CHECK (target_height >= 2),
       ADD COLUMN IF NOT EXISTS run_kind text NOT NULL DEFAULT 'whole'
         CHECK (run_kind IN ('whole', 'encode', 'assemble')),
@@ -62,8 +64,12 @@ try {
       storage_id text,
       expires_at timestamptz NOT NULL DEFAULT now() + interval '24 hours'
     );
-    ALTER TABLE multipart_uploads ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'pending'
-      CHECK (state IN ('pending', 'queued', 'rejected', 'expired'));
+    ALTER TABLE multipart_uploads
+      ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'queued', 'rejected', 'expired')),
+      ADD COLUMN IF NOT EXISTS client_id text;
+    CREATE INDEX IF NOT EXISTS multipart_uploads_pending_by_client
+      ON multipart_uploads (client_id, expires_at) WHERE state = 'pending';
     CREATE INDEX IF NOT EXISTS multipart_uploads_by_expiry
       ON multipart_uploads (expires_at) WHERE storage_id IS NOT NULL;
 
@@ -109,6 +115,8 @@ try {
     WHERE first_claimed_at IS NULL AND started_at IS NOT NULL;
 
     CREATE INDEX IF NOT EXISTS job_attempts_by_job ON job_attempts (job_id, started_at);
+    CREATE INDEX IF NOT EXISTS jobs_active_by_client
+      ON jobs (client_id, upload_id) WHERE state IN ('queued', 'running');
     CREATE INDEX IF NOT EXISTS jobs_by_upload
       ON jobs (upload_id, target_height) WHERE upload_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS jobs_queue_order

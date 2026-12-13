@@ -42,6 +42,12 @@ export const config = {
     maxBytes: integerSetting("SOURCE_CACHE_MAX_BYTES", 0, 0),
   },
   uploadEndpoint: process.env.S3_UPLOAD_ENDPOINT,
+  redisUrl: process.env.REDIS_URL ?? "redis://127.0.0.1:6380",
+  rateNamespace: process.env.QUEUE_RATE_NAMESPACE ?? "distributed-video-queue",
+  submissionBurst: integerSetting("QUEUE_SUBMISSION_BURST", 6),
+  submissionsPerMinute: integerSetting("QUEUE_SUBMISSIONS_PER_MINUTE", 6),
+  clientActiveJobs: integerSetting("QUEUE_CLIENT_ACTIVE_JOBS", 8),
+  clientActiveBytes: integerSetting("QUEUE_CLIENT_ACTIVE_BYTES", 2 * 1024 * 1024 * 1024),
   s3: {
     endpoint: process.env.S3_ENDPOINT ?? "http://127.0.0.1:8333",
     region: process.env.S3_REGION ?? "us-east-1",

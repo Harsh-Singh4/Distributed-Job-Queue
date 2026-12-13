@@ -5,10 +5,12 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler, type Response } from "express";
 import multer from "multer";
+import { closeAdmission, createBrowserClient, isAdmissionUnavailable, limitMutation } from "./admission.ts";
 import { config, prepareStorage } from "./config.ts";
 import { db, enqueueRenditions, findJob, findSubmission, priorities, publicJob, queueMetrics, recentJobs, retryJob, type Job } from "./db.ts";
 import { parseOutputSettings, prepareVideo, uploadFileName } from "./intake.ts";
 import { fileSha256, InvalidVideo } from "./media.ts";
+import { checkClientCapacity, QuotaExceeded, withClientQuota } from "./quota.ts";
 import { deleteObject, downloadObject, readObject, uploadObject } from "./storage.ts";
 import {
   assembleUpload, confirmedUploadParts, findUploadSession, multipartKey, multipartSubmissionKey, openMultipartUpload,
@@ -29,6 +31,11 @@ app.use(["/jobs", "/uploads"], (_request, response, next) => {
   response.set("Cache-Control", "no-store");
   next();
 });
+
+const limitSubmission = limitMutation("submission");
+const limitPart = limitMutation("part");
+
+app.post("/clients", createBrowserClient);
 
 function submissionFingerprint(sha256: string, fileName: string, heights: number[], priority: string) {
   return createHash("sha256").update(JSON.stringify([sha256, fileName, heights, priority])).digest("hex");
@@ -51,13 +58,20 @@ async function replaySubmission(response: Response, submission: { key: string; f
   return true;
 }
 
-app.post("/jobs", upload.single("video"), async (request, response) => {
+async function discardStagedUpload(key: string) {
+  await deleteObject(key, AbortSignal.timeout(3000)).catch((error: unknown) => {
+    console.error("Could not remove an unqueued upload", error);
+  });
+}
+
+app.post("/jobs", limitSubmission, upload.single("video"), async (request, response) => {
   const file = request.file;
   if (!file) {
     response.status(400).json({ error: "Choose one video to upload." });
     return;
   }
 
+  const clientId: string = response.locals.clientId;
   const id = randomUUID();
   const inputKey = "inputs/" + id;
   try {
@@ -72,18 +86,33 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
     const sha256 = await fileSha256(file.path);
     let submission: { key: string; fingerprint: string } | undefined;
     if (key !== undefined) {
-      submission = { key, fingerprint: submissionFingerprint(sha256, fileName, requestedHeights, priority) };
-      if (await replaySubmission(response, submission)) return;
+      const fingerprint = submissionFingerprint(sha256, fileName, requestedHeights, priority);
+      submission = { key: clientId + "/" + key, fingerprint };
+      // Unscoped keys belong to submissions made before client quotas were introduced.
+      if (await replaySubmission(response, submission) || await replaySubmission(response, { key, fingerprint })) return;
     }
 
     const { heights, plan } = await prepareVideo(file.path, requestedHeights);
+    try {
+      await checkClientCapacity(db, clientId, file.size, heights.length);
+    } catch (error) {
+      if (error instanceof QuotaExceeded && submission && await replaySubmission(response, submission)) return;
+      throw error;
+    }
     await uploadObject(inputKey, file.path, "application/octet-stream", AbortSignal.timeout(120_000), { sha256 });
-    const jobs = await enqueueRenditions(id, fileName, inputKey, heights, plan, priority, submission);
+    const jobs = await withClientQuota(clientId, async (connection) => {
+      if (submission && await findSubmission(submission.key, connection)) return [];
+      await checkClientCapacity(connection, clientId, file.size, heights.length);
+      return enqueueRenditions(
+        id, fileName, inputKey, heights, plan, priority, submission, undefined, { clientId, bytes: file.size, connection },
+      );
+    }).catch(async (error: unknown) => {
+      if (error instanceof QuotaExceeded) await discardStagedUpload(inputKey);
+      throw error;
+    });
     if (submission && jobs.length === 0) {
-      // Acknowledged conflict. This request's input is unreferenced and can be removed.
-      await deleteObject(inputKey, AbortSignal.timeout(3000)).catch((error: unknown) => {
-        console.error("Could not remove a duplicate staged upload", error);
-      });
+      // Acknowledged replay. This request's staged input is unreferenced.
+      await discardStagedUpload(inputKey);
       if (!(await replaySubmission(response, submission))) throw new Error("The accepted upload could not be found.");
       return;
     }
@@ -103,14 +132,16 @@ app.param("uploadId", (_request, _response, next, value: string) => {
   next();
 });
 
-app.put("/uploads/:uploadId", express.json({ limit: "4kb" }), async (request, response) => {
+app.put("/uploads/:uploadId", limitSubmission, express.json({ limit: "4kb" }), async (request, response) => {
   const id = request.params.uploadId;
   const { fileName, bytes, heights, priority } = request.body ?? {};
   if (typeof fileName !== "string" || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > config.maxUploadBytes) {
     throw new UploadProblem(400, "Choose a video between 1 byte and 512 MiB.");
   }
   const settings = parseOutputSettings(heights, priority);
-  const session = await registerUpload(id, uploadFileName(fileName), bytes, settings.requestedHeights, settings.priority);
+  const session = await registerUpload(
+    id, uploadFileName(fileName), bytes, settings.requestedHeights, settings.priority, response.locals.clientId,
+  );
   const existing = await findSubmission(multipartSubmissionKey(id));
   const parts = existing ? null : await confirmedUploadParts(await openMultipartUpload(session));
   const count = partCount(session);
@@ -120,13 +151,15 @@ app.put("/uploads/:uploadId", express.json({ limit: "4kb" }), async (request, re
   response.json({ partSize, partCount: count, uploaded });
 });
 
-app.post("/uploads/:uploadId/parts/:part", async (request, response) => {
-  const session = await openMultipartUpload(await findUploadSession(request.params.uploadId));
+app.post("/uploads/:uploadId/parts/:part", limitPart, async (request, response) => {
+  const session = await openMultipartUpload(await findUploadSession(request.params.uploadId, response.locals.clientId));
   response.json({ url: await signPart(session, Number(request.params.part)) });
 });
 
-app.post("/uploads/:uploadId/complete", async (request, response) => {
+app.post("/uploads/:uploadId/complete", limitSubmission, async (request, response) => {
+  const clientId: string = response.locals.clientId;
   const id = request.params.uploadId;
+  const original = await findUploadSession(id, clientId);
   const key = multipartSubmissionKey(id);
   const previous = await findSubmission(key);
   if (previous) {
@@ -135,7 +168,7 @@ app.post("/uploads/:uploadId/complete", async (request, response) => {
     return;
   }
 
-  const session = await openMultipartUpload(await findUploadSession(id));
+  const session = await openMultipartUpload(original);
   const inputKey = multipartKey(session);
   await assembleUpload(session);
   const work = await mkdtemp(join(config.paths.incoming, "multipart-"));
@@ -147,9 +180,15 @@ app.post("/uploads/:uploadId/complete", async (request, response) => {
     const { heights, plan } = await prepareVideo(path, session.heights);
     const priority = priorities[session.priority];
     const fingerprint = submissionFingerprint(sha256, session.file_name, session.heights, priority);
-    const jobs = await enqueueRenditions(
-      session.source_id, session.file_name, inputKey, heights, plan, priority, { key, fingerprint }, { id, sha256 },
-    );
+    const jobs = await withClientQuota(clientId, async (connection) => {
+      const current = await findUploadSession(id, clientId, connection);
+      if (await findSubmission(key, connection)) return [];
+      await checkClientCapacity(connection, clientId, current.client_id ? 0 : current.byte_size, heights.length);
+      return enqueueRenditions(
+        session.source_id, session.file_name, inputKey, heights, plan, priority, { key, fingerprint }, { id, sha256 },
+        { clientId, bytes: session.byte_size, connection },
+      );
+    });
     if (jobs.length > 0) {
       acceptedSubmission(response, jobs);
     } else if (!(await replaySubmission(response, { key, fingerprint }))) {
@@ -186,18 +225,27 @@ app.get("/jobs/:id", async (request, response) => {
   response.json(publicJob(job));
 });
 
-app.post("/jobs/:id/retry", async (request, response) => {
-  if (!idPattern.test(request.params.id)) {
+app.post("/jobs/:id/retry", limitSubmission, async (request, response) => {
+  const id = request.params.id;
+  const clientId: string = response.locals.clientId;
+  const job = idPattern.test(id) ? await findJob(id) : undefined;
+  if (!job || (job.client_id !== null && job.client_id !== clientId)) {
     response.status(404).json({ error: "Job not found." });
     return;
   }
-  const queued = await retryJob(request.params.id);
+  if (job.state !== "failed") {
+    response.status(409).json({ error: "Only failed jobs can be queued again." });
+    return;
+  }
+  const queued = job.client_id === null ? await retryJob(id) : await withClientQuota(clientId, async (connection) => {
+    if ((await findJob(id, connection))?.state !== "failed") return undefined;
+    await checkClientCapacity(connection, clientId, job.source_bytes ?? 0, 1, job.upload_id);
+    return retryJob(id, connection);
+  });
   if (queued) {
     response.location("/jobs/" + queued.id).status(202).json(publicJob(queued));
-  } else if (await findJob(request.params.id)) {
-    response.status(409).json({ error: "Only failed jobs can be queued again." });
   } else {
-    response.status(404).json({ error: "Job not found." });
+    response.status(409).json({ error: "Only failed jobs can be queued again." });
   }
 });
 
@@ -252,6 +300,14 @@ const handleError: ErrorRequestHandler = (error: unknown, _request, response, ne
     next(error);
     return;
   }
+  if (error instanceof QuotaExceeded) {
+    response.status(429).json({ code: error.code, error: error.message });
+    return;
+  }
+  if (isAdmissionUnavailable(error)) {
+    response.set("Retry-After", "2").status(503).json({ error: "Upload controls are temporarily unavailable. Try again shortly." });
+    return;
+  }
   if (error instanceof UploadProblem) {
     response.status(error.status).json({ error: error.message });
     return;
@@ -299,7 +355,10 @@ const uploadCleanup = setInterval(() => {
 
 function stop() {
   clearInterval(uploadCleanup);
-  server.close(() => void db.end());
+  server.close(() => {
+    closeAdmission();
+    void db.end();
+  });
 }
 
 process.once("SIGINT", stop);

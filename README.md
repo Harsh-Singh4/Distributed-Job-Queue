@@ -35,7 +35,7 @@ The app runs on one machine. The TypeScript API saves the uploaded file and queu
 Use Node.js 22 or newer, Docker Desktop, and FFmpeg with `ffprobe`. On this workstation, `.env` points to the existing portable FFmpeg install and stores media under `D:\DistributedVideoQueue\stage2`. For another machine, copy `.env.example` to `.env` if you need to set custom binary or data paths.
 
 ```powershell
-docker compose up -d --wait db storage
+docker compose up -d --wait db storage redis
 npm.cmd ci
 npm.cmd run dev
 ```
@@ -60,7 +60,7 @@ New uploads and completed encodes use a private S3-compatible SeaweedFS bucket. 
 Stop an older API or worker after its active conversions finish. Keep the existing PostgreSQL volume, then start the services from the project directory.
 
 ```powershell
-docker compose up -d --wait db storage
+docker compose up -d --wait db storage redis
 npm.cmd ci
 npm.cmd run db:setup
 docker compose --profile workers build worker-a
@@ -176,3 +176,15 @@ Run `npm.cmd run db:setup` before updating an existing installation. It also all
 For the demo, upload the 66-second 1080p fixture at 360p and 720p. Pause after a few parts, click **Resume upload**, and verify that the saved count is restored and both outputs appear once. In the live browser test I interrupted part 7 after six complete parts. The old upload path resent 94,010,019 bytes. The new path sent only parts 7 through 12, totaling 43,678,371 bytes on resume. FFprobe confirmed 66 seconds of H.264 video and AAC audio in both outputs.
 
 Run `node --import tsx --test test/multipart.test.ts` with PostgreSQL and SeaweedFS running to check signed part sizes, repeated completion, and expiry. The part lifecycle follows the [Amazon S3 multipart upload APIs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html).
+
+### Share rate limits and enforce client quotas
+
+Start Redis alongside PostgreSQL and SeaweedFS, then run `npm.cmd run db:setup` and restart the API. Browser clients get a signed cookie. API clients can obtain the same cookie with `POST /clients` and send it on later requests. Requests without a valid cookie share the limits for their connection IP. This local queue still uses anonymous clients. A separate IP limit applies to browser clients on the same network.
+
+The default submission bucket allows a burst of six requests and refills six tokens per minute. Starting or resuming an upload, completing it, submitting through `POST /jobs`, and retrying a failed job use that bucket. Part signing has its own burst of 64 so a maximum-size video can request all its parts. Rate-limited requests return HTTP 429 with `Retry-After`. The dashboard and downloads remain available if Redis is down, and upload mutations return HTTP 503. [Redis rate limiter documentation](https://redis.io/docs/latest/develop/use-cases/rate-limiter/)
+
+PostgreSQL caps each client at eight queued or running renditions and 2 GiB of active source bytes. A pending multipart session reserves bytes until it completes or expires. Once queued, the source counts once across its active renditions. The slot and byte checks run under a short per-client database lock so simultaneous requests cannot overbook. A request that hits a quota returns HTTP 429 with either `active_bytes` or `active_jobs`.
+
+Configure the limits with `QUEUE_SUBMISSION_BURST`, `QUEUE_SUBMISSIONS_PER_MINUTE`, `QUEUE_CLIENT_ACTIVE_JOBS`, and `QUEUE_CLIENT_ACTIVE_BYTES`. API processes for the same queue use the same PostgreSQL database, `REDIS_URL`, and `QUEUE_RATE_NAMESPACE`.
+
+Run `node --import tsx --test test/admission.test.ts` to repeat the burst across two API processes. The previous release accepted all ten requests from one client. The shared limiter accepted six and returned 429 for four, while a second client on the same IP could still submit. The test also races byte reservations and job submissions with smaller quota limits to check that concurrent requests stay within budget.

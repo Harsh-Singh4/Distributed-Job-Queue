@@ -1,8 +1,13 @@
 async function uploadJson(url, options) {
   const response = await fetch(url, options);
+  if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) {
-    const error = new Error(data.error ?? "The upload could not continue.");
+    const wait = response.headers.get("Retry-After");
+    const message = data.code === "rate_limited" && wait
+      ? "Too many requests. Wait " + wait + " seconds, then resume."
+      : data.error ?? "The upload could not continue.";
+    const error = new Error(message);
     error.status = response.status;
     throw error;
   }
@@ -10,6 +15,7 @@ async function uploadJson(url, options) {
 }
 
 export async function uploadVideo(id, file, heights, priority, signal, onProgress) {
+  await uploadJson("/clients", { method: "POST", signal });
   const url = "/uploads/" + id;
   const session = await uploadJson(url, {
     method: "PUT",

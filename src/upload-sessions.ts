@@ -1,4 +1,6 @@
+import type { PoolClient } from "pg";
 import { db, priorities, type JobPriority } from "./db.ts";
+import { checkClientCapacity, withClientQuota } from "./quota.ts";
 import {
   abortMultipartObject, completeMultipartObject, createMultipartObject, deleteObject, listMultipartParts, objectSize, signedUploadPart,
 } from "./storage.ts";
@@ -16,6 +18,7 @@ export type UploadSession = {
   source_id: string;
   file_name: string;
   byte_size: number;
+  client_id: string | null;
   heights: number[];
   priority: number;
   storage_id: string | null;
@@ -44,24 +47,49 @@ function ensureActive(session: UploadSession) {
   }
 }
 
-export async function findUploadSession(id: string) {
-  const { rows } = await db.query<UploadSession>("SELECT * FROM multipart_uploads WHERE id = $1", [id]);
+export async function findUploadSession(id: string, clientId?: string, connection: typeof db | PoolClient = db) {
+  const { rows } = await connection.query<UploadSession>(`
+    SELECT * FROM multipart_uploads WHERE id = $1
+      AND ($2::text IS NULL OR client_id IS NULL OR client_id = $2)
+  `, [id, clientId ?? null]);
   if (!rows[0]) throw new UploadProblem(404, "Upload session not found.");
   return rows[0];
 }
 
-export async function registerUpload(id: string, fileName: string, bytes: number, heights: number[], priority: JobPriority) {
+export async function registerUpload(
+  id: string, fileName: string, bytes: number, heights: number[], priority: JobPriority, clientId?: string,
+) {
   const band = priorities.indexOf(priority);
-  const { rows } = await db.query<UploadSession>(`
-    INSERT INTO multipart_uploads (id, file_name, byte_size, heights, priority)
-    VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING RETURNING *
-  `, [id, fileName, bytes, heights, band]);
-  const session = rows[0] ?? await findUploadSession(id);
-  if (session.file_name !== fileName || session.byte_size !== bytes || session.priority !== band
-    || session.heights.join(",") !== heights.join(",")) {
-    throw new UploadProblem(409, "This upload session already belongs to a different file or settings.");
+  async function register(connection: typeof db | PoolClient) {
+    const found = await connection.query<UploadSession>("SELECT * FROM multipart_uploads WHERE id = $1", [id]);
+    let session = found.rows[0];
+    if (!session) {
+      if (clientId) await checkClientCapacity(connection, clientId, bytes, 0);
+      const inserted = await connection.query<UploadSession>(`
+        INSERT INTO multipart_uploads (id, file_name, byte_size, heights, priority, client_id)
+        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING RETURNING *
+      `, [id, fileName, bytes, heights, band, clientId ?? null]);
+      session = inserted.rows[0] ?? await findUploadSession(id, clientId, connection);
+    }
+    if (clientId && session.client_id !== null && session.client_id !== clientId) {
+      throw new UploadProblem(404, "Upload session not found.");
+    }
+    if (session.file_name !== fileName || session.byte_size !== bytes || session.priority !== band
+      || session.heights.join(",") !== heights.join(",")) {
+      throw new UploadProblem(409, "This upload session already belongs to a different file or settings.");
+    }
+    if (clientId && session.client_id === null && session.state === "pending" && session.expires_at.getTime() > Date.now()) {
+      // A resume can adopt a pending session from before quota enforcement.
+      await checkClientCapacity(connection, clientId, bytes, 0);
+      const updated = await connection.query<UploadSession>(`
+        UPDATE multipart_uploads SET client_id = $2 WHERE id = $1 AND client_id IS NULL AND state = 'pending'
+        RETURNING *
+      `, [id, clientId]);
+      session = updated.rows[0] ?? await findUploadSession(id, clientId, connection);
+    }
+    return session;
   }
-  return session;
+  return clientId ? withClientQuota(clientId, register) : register(db);
 }
 
 export async function openMultipartUpload(session: UploadSession): Promise<OpenUpload> {
