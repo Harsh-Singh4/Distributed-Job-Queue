@@ -35,6 +35,8 @@ export const config = {
   leaseMs,
   heartbeatMs,
   maxAttempts: positiveInteger("QUEUE_MAX_ATTEMPTS", 3),
+  queueAging: process.env.QUEUE_AGING_ENABLED !== "false",
+  overdueAfterMs: positiveInteger("QUEUE_OVERDUE_AFTER_MS", 300_000),
   s3: {
     endpoint: process.env.S3_ENDPOINT ?? "http://127.0.0.1:8333",
     region: process.env.S3_REGION ?? "us-east-1",

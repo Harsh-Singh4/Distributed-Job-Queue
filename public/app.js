@@ -2,6 +2,7 @@ const form = document.querySelector("#upload-form");
 const fileInput = document.querySelector("#video");
 const fileName = document.querySelector("#file-name");
 const outputSizes = Array.from(form.querySelectorAll(".output-height"));
+const priority = document.querySelector("#priority");
 const submit = document.querySelector("#submit");
 const uploadMessage = document.querySelector("#upload-message");
 const queueError = document.querySelector("#queue-error");
@@ -11,6 +12,7 @@ const jobList = document.querySelector("#jobs");
 const template = document.querySelector("#job-template");
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const labels = { queued: "Queued", running: "Encoding", succeeded: "Ready", failed: "Failed" };
+const priorityLabels = { low: "Low", normal: "Normal", high: "High" };
 let uploading = false;
 
 form.addEventListener("change", () => {
@@ -27,6 +29,7 @@ form.addEventListener("submit", async (event) => {
   uploading = true;
   submit.disabled = true;
   fileInput.disabled = true;
+  priority.disabled = true;
   for (const input of outputSizes) input.disabled = true;
   setUploadMessage("Uploading and checking the video…");
   try {
@@ -42,6 +45,7 @@ form.addEventListener("submit", async (event) => {
   } finally {
     uploading = false;
     fileInput.disabled = false;
+    priority.disabled = false;
     for (const input of outputSizes) input.disabled = false;
     submit.disabled = fileInput.files.length === 0 || !outputSizes.some((input) => input.checked);
   }
@@ -83,6 +87,7 @@ function renderJobs(jobs) {
     row.dataset.id = job.id;
     existing.delete(job.id);
     const meta = [dateFormat.format(new Date(job.createdAt))];
+    if (job.priority) meta.push(priorityLabels[job.priority] + " priority");
     if (job.segmentTotal) meta.push(job.segmentsDone + "/" + job.segmentTotal + " segments saved");
     if (!job.segmentTotal && job.uploadId) meta.push("Whole-file conversion");
     if (job.attemptCount > 0) meta.push((job.phase === "assemble" ? "Assembly attempt " : "Attempt ") + job.attemptCount);

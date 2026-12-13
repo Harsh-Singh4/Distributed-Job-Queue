@@ -29,6 +29,14 @@
           <label><input type="checkbox" class="output-height" value="720" checked> 720p</label>
           <label><input type="checkbox" class="output-height" value="1080"> 1080p</label>
         </fieldset>
+        <label class="priority-control">
+          <span>Priority</span>
+          <select id="priority" name="priority">
+            <option value="low">Low</option>
+            <option value="normal" selected>Normal</option>
+            <option value="high">High</option>
+          </select>
+        </label>
         <div class="upload-actions">
           <button id="submit" type="submit" disabled>Queue conversion</button>
           <p id="upload-message" role="status" aria-live="polite"></p>

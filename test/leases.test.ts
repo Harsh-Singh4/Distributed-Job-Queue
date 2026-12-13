@@ -1,30 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { Pool } from "pg";
+import { withQueue } from "./queue-fixture.ts";
 
 test("lease ownership, expiration, fencing, and retry run atomically", async () => {
-  if (existsSync(".env")) process.loadEnvFile(".env");
-  const connectionString = process.env.DATABASE_URL
-    ?? "postgresql://video_queue:video_queue@127.0.0.1:5433/video_queue";
-  const admin = new Pool({ connectionString });
-  const schema = "lease_test_" + randomUUID().replaceAll("-", "");
-  let queue: typeof import("../src/db.ts") | undefined;
-
-  try {
-    await admin.query("CREATE SCHEMA " + schema);
-    const isolatedUrl = new URL(connectionString);
-    const options = isolatedUrl.searchParams.get("options");
-    isolatedUrl.searchParams.set("options", [options, "-csearch_path=" + schema].filter(Boolean).join(" "));
-    process.env.DATABASE_URL = isolatedUrl.toString();
-    process.env.QUEUE_MAX_ATTEMPTS = "3";
-    await promisify(execFile)(process.execPath, ["--import", "tsx", "src/setup.ts"]);
-    queue = await import("../src/db.ts");
-
+  await withQueue(async (queue) => {
     const id = randomUUID();
     await queue.enqueue(id, "race.mp4", "unused-test-key");
     const claims = (await Promise.all([queue.claimJob(), queue.claimJob()])).filter(Boolean);
@@ -161,9 +142,5 @@ test("lease ownership, expiration, fencing, and retry run atomically", async () 
     assert.equal(await queue.finishJob(assemblyRetry, { state: "succeeded", output: "verified.mp4" }), true);
     assert.equal((await queue.findJob(high.id))?.state, "succeeded");
     assert.equal((await queue.findJob(low.id))?.segments_done, 0);
-  } finally {
-    await queue?.db.end();
-    await admin.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    await admin.end();
-  }
+  });
 });

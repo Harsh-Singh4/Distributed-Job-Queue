@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler } from "express";
 import multer from "multer";
 import { config, prepareStorage } from "./config.ts";
-import { db, enqueueRenditions, findJob, publicJob, recentJobs, retryJob } from "./db.ts";
+import { db, enqueueRenditions, findJob, priorities, publicJob, queueMetrics, recentJobs, retryJob } from "./db.ts";
 import { InvalidVideo, probeVideo } from "./media.ts";
 import { planSegments } from "./segments.ts";
 import { readObject, uploadObject } from "./storage.ts";
@@ -17,7 +17,7 @@ const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 const upload = multer({
   dest: config.paths.incoming,
-  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 1, fieldSize: 64 },
+  limits: { fileSize: config.maxUploadBytes, files: 1, fields: 2, fieldSize: 64 },
 });
 
 app.use("/jobs", (_request, response, next) => {
@@ -42,12 +42,18 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
       return;
     }
 
+    const priority = priorities.find((value) => value === (request.body?.priority ?? "normal"));
+    if (!priority) {
+      response.status(400).json({ error: "Choose High, Normal, or Low priority." });
+      return;
+    }
+
     const source = await probeVideo(file.path);
     const sourceHeight = Math.floor(source.displayHeight / 2) * 2;
     const heights = [...new Set(requested.map((value) => Math.min(Number(value), sourceHeight)))].sort((a, b) => a - b);
     const plan = await planSegments(file.path, source);
     await uploadObject(inputKey, file.path, "application/octet-stream", AbortSignal.timeout(120_000));
-    const jobs = await enqueueRenditions(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputKey, heights, plan);
+    const jobs = await enqueueRenditions(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputKey, heights, plan, priority);
     const renditions = jobs.map(publicJob);
     response.location("/jobs/" + id).status(202).json({ ...renditions[0], renditions });
   } finally {
@@ -59,6 +65,10 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
 
 app.get("/jobs", async (_request, response) => {
   response.json((await recentJobs()).map(publicJob));
+});
+
+app.get("/queue/metrics", async (_request, response) => {
+  response.set("Cache-Control", "no-store").json(await queueMetrics());
 });
 
 app.get("/jobs/:id", async (request, response) => {

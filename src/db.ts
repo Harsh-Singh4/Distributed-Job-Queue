@@ -5,6 +5,8 @@ import { config } from "./config.ts";
 import { segmentCount, type SegmentPlan } from "./segments.ts";
 
 export type JobState = "queued" | "running" | "succeeded" | "failed";
+export const priorities = ["low", "normal", "high"] as const;
+export type JobPriority = typeof priorities[number];
 
 export type Job = {
   id: string;
@@ -29,9 +31,16 @@ export type Job = {
   worker_id: string | null;
   lease_token: string | null;
   attempt_count: number;
+  priority: number;
+  first_claimed_at: Date | null;
 };
 
-export type Claim = Job & { lease_token: string; worker_id: string };
+export type Claim = Job & {
+  lease_token: string;
+  worker_id: string;
+  dispatch_number: string;
+  aged_dispatch: boolean;
+};
 
 export const db = new Pool({
   connectionString: config.databaseUrl,
@@ -56,19 +65,20 @@ async function queueQuery<T extends QueryResultRow>(sql: string, args: unknown[]
 
 export async function enqueueRenditions(
   uploadId: string, fileName: string, inputKey: string, heights: number[], plan: SegmentPlan | null,
+  priority: JobPriority = "normal",
 ) {
   const result = await queueQuery<Job>(
     `INSERT INTO jobs (
        id, upload_id, file_name, input_path, storage_backend, preset, created_at,
-       target_height, run_kind, segment_plan, segment_total
+       target_height, run_kind, segment_plan, segment_total, priority
      )
      SELECT id, $1, $2, $3, 's3', 'mp4-' || height,
             clock_timestamp() + ord * interval '1 microsecond',
-            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7
+            height, CASE WHEN $6::jsonb IS NULL THEN 'whole' ELSE 'encode' END, $6, $7, $8
      FROM unnest($4::uuid[], $5::int[]) WITH ORDINALITY AS renditions(id, height, ord)
      RETURNING *`,
     [uploadId, fileName, inputKey, heights.map((_, i) => i === 0 ? uploadId : randomUUID()), heights,
-      plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan)],
+      plan === null ? null : JSON.stringify(plan), plan === null ? 0 : segmentCount(plan), priorities.indexOf(priority)],
   );
   const byHeight = new Map(result.rows.map((job) => [job.target_height, job]));
   return heights.map((height) => byHeight.get(height)!);
@@ -88,31 +98,74 @@ export async function recentJobs() {
   return result.rows;
 }
 
-export async function claimJob(encoderFingerprint?: string) {
+export async function claimJob(encoderFingerprint?: string, aging = config.queueAging) {
+  // Serialize the short dispatch decision so both workers share one successful-claim count.
   const result = await queueQuery<Claim>(`
-    WITH candidate AS (
-      SELECT id FROM jobs
-      WHERE state = 'queued' AND available_at <= clock_timestamp() AND attempt_count < $1
+    WITH turn AS MATERIALIZED (
+      SELECT successful_claims + 1 AS dispatch_number FROM queue_scheduler WHERE id = 1 FOR UPDATE
+    ), candidate AS (
+      SELECT jobs.id, turn.dispatch_number, lane.overdue
+      FROM jobs CROSS JOIN turn
+      CROSS JOIN LATERAL (
+        SELECT $7::boolean AND turn.dispatch_number % 10 = 0
+          AND jobs.available_at <= statement_timestamp() - $8::double precision * interval '1 millisecond' AS overdue
+      ) AS lane
+      WHERE state = 'queued' AND available_at <= statement_timestamp() AND attempt_count < $1
         AND ($2::boolean OR storage_backend = 's3')
         AND (run_kind <> 'encode' OR ($6::text IS NOT NULL
           AND (encoder_fingerprint IS NULL OR encoder_fingerprint = $6)))
-      ORDER BY created_at, id
-      LIMIT 1 FOR UPDATE SKIP LOCKED
+      ORDER BY lane.overdue DESC,
+        CASE WHEN lane.overdue THEN available_at END,
+        CASE WHEN NOT lane.overdue THEN priority END DESC,
+        created_at, jobs.id
+      LIMIT 1 FOR UPDATE OF jobs SKIP LOCKED
     ), claimed AS (
       UPDATE jobs
       SET state = 'running', started_at = clock_timestamp(), finished_at = NULL,
+          first_claimed_at = COALESCE(first_claimed_at, clock_timestamp()),
           worker_id = $3, lease_token = $4,
           lease_until = clock_timestamp() + $5::int * interval '1 millisecond',
           attempt_count = attempt_count + 1
       FROM candidate WHERE jobs.id = candidate.id
-      RETURNING jobs.*
+      RETURNING jobs.*, candidate.dispatch_number, candidate.overdue AS aged_dispatch
+    ), counted AS (
+      UPDATE queue_scheduler SET successful_claims = claimed.dispatch_number
+      FROM claimed WHERE queue_scheduler.id = 1
     ), recorded AS (
-      INSERT INTO job_attempts (job_id, lease_token, worker_id, started_at)
-      SELECT id, lease_token, worker_id, started_at FROM claimed
+      INSERT INTO job_attempts (
+        job_id, lease_token, worker_id, started_at, dispatch_number, aged_dispatch, segments_at_claim
+      )
+      SELECT id, lease_token, worker_id, started_at, dispatch_number, aged_dispatch, segments_done FROM claimed
     )
     SELECT * FROM claimed
-  `, [config.maxAttempts, config.localJobs, config.workerId, randomUUID(), config.leaseMs, encoderFingerprint ?? null]);
+  `, [
+    config.maxAttempts, config.localJobs, config.workerId, randomUUID(), config.leaseMs,
+    encoderFingerprint ?? null, aging, config.overdueAfterMs,
+  ]);
   return result.rows[0];
+}
+
+export async function queueMetrics() {
+  const result = await db.query<{
+    priority: number; runnable: number; oldest_runnable_ms: number | null; p95_first_claim_ms: number | null;
+  }>(`
+    SELECT bands.priority,
+      count(jobs.id) FILTER (WHERE state = 'queued' AND available_at <= statement_timestamp())::int AS runnable,
+      max(EXTRACT(epoch FROM statement_timestamp() - available_at) * 1000)
+        FILTER (WHERE state = 'queued' AND available_at <= statement_timestamp())::float8 AS oldest_runnable_ms,
+      percentile_cont(0.95) WITHIN GROUP (
+        ORDER BY GREATEST(0, EXTRACT(epoch FROM first_claimed_at - created_at) * 1000)::float8
+      ) FILTER (WHERE first_claimed_at IS NOT NULL) AS p95_first_claim_ms
+    FROM (VALUES (0), (1), (2)) AS bands(priority)
+    LEFT JOIN jobs ON jobs.priority = bands.priority
+    GROUP BY bands.priority ORDER BY bands.priority DESC
+  `);
+  return result.rows.map((row) => ({
+    priority: priorities[row.priority],
+    runnable: row.runnable,
+    oldestRunnableMs: row.oldest_runnable_ms,
+    p95FirstClaimMs: row.p95_first_claim_ms,
+  }));
 }
 
 export async function renewLease(claim: Claim) {
@@ -163,7 +216,7 @@ export type JobOutcome =
 export async function finishJob(claim: Claim, outcome: JobOutcome) {
   const error = outcome.state === "failed" ? outcome.error : null;
   // Evaluate the deadline after acquiring the row lock, even if a lock holder did not update it.
-  const result = await queueQuery(`
+  const settle = () => queueQuery(`
     WITH locked AS MATERIALIZED (
       SELECT id, lease_until FROM jobs
       WHERE id = $1 AND state = 'running' AND lease_token = $2
@@ -185,7 +238,16 @@ export async function finishJob(claim: Claim, outcome: JobOutcome) {
     claim.id, claim.lease_token, outcome.state, outcome.state === "succeeded" ? outcome.output : null,
     outcome.state === "failed" && outcome.retryable, config.maxAttempts, error,
   ]);
-  return result.rowCount === 1;
+  try {
+    return (await settle()).rowCount === 1;
+  } catch (error) {
+    // A disconnect can hide a successful commit. The attempt-specific pointer is authoritative.
+    if (outcome.state === "succeeded") {
+      const persisted = await findJob(claim.id);
+      if (persisted?.state === "succeeded" && persisted.output_path === outcome.output) return true;
+    }
+    throw error;
+  }
 }
 
 export type Checkpoint = { segment_index: number; object_key: string; sha256: string };
@@ -271,6 +333,7 @@ export function publicJob(job: Job) {
     id: job.id,
     fileName: job.file_name,
     preset: job.preset,
+    priority: priorities[job.priority],
     uploadId: job.upload_id,
     targetHeight: job.target_height,
     phase: job.run_kind,
@@ -280,6 +343,7 @@ export function publicJob(job: Job) {
     error: job.last_error,
     createdAt: job.created_at,
     startedAt: job.started_at,
+    firstClaimedAt: job.first_claimed_at,
     finishedAt: job.finished_at,
     availableAt: job.available_at,
     attemptCount: job.attempt_count,

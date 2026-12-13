@@ -46,7 +46,9 @@ try {
       ADD COLUMN IF NOT EXISTS segment_plan jsonb,
       ADD COLUMN IF NOT EXISTS segment_total int NOT NULL DEFAULT 0 CHECK (segment_total >= 0),
       ADD COLUMN IF NOT EXISTS segments_done int NOT NULL DEFAULT 0 CHECK (segments_done BETWEEN 0 AND segment_total),
-      ADD COLUMN IF NOT EXISTS encoder_fingerprint text;
+      ADD COLUMN IF NOT EXISTS encoder_fingerprint text,
+      ADD COLUMN IF NOT EXISTS priority smallint NOT NULL DEFAULT 1 CHECK (priority BETWEEN 0 AND 2),
+      ADD COLUMN IF NOT EXISTS first_claimed_at timestamptz;
 
     CREATE TABLE IF NOT EXISTS job_segments (
       job_id uuid NOT NULL REFERENCES jobs(id),
@@ -66,9 +68,28 @@ try {
       state text NOT NULL DEFAULT 'running' CHECK (state IN ('running', 'succeeded', 'failed', 'expired')),
       error text
     );
+    ALTER TABLE job_attempts
+      ADD COLUMN IF NOT EXISTS dispatch_number bigint,
+      ADD COLUMN IF NOT EXISTS aged_dispatch boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS segments_at_claim int;
+
+    CREATE TABLE IF NOT EXISTS queue_scheduler (
+      id int PRIMARY KEY CHECK (id = 1),
+      successful_claims bigint NOT NULL DEFAULT 0
+    );
+    INSERT INTO queue_scheduler (id) VALUES (1) ON CONFLICT DO NOTHING;
+
+    UPDATE jobs AS job SET first_claimed_at = history.first_started_at
+    FROM (SELECT job_id, min(started_at) AS first_started_at FROM job_attempts GROUP BY job_id) AS history
+    WHERE job.id = history.job_id AND job.first_claimed_at IS NULL;
+    UPDATE jobs SET first_claimed_at = started_at
+    WHERE first_claimed_at IS NULL AND started_at IS NOT NULL;
+
     CREATE INDEX IF NOT EXISTS job_attempts_by_job ON job_attempts (job_id, started_at);
     CREATE INDEX IF NOT EXISTS jobs_queue_order
       ON jobs (created_at, id) WHERE state = 'queued';
+    CREATE INDEX IF NOT EXISTS jobs_runnable_by_time
+      ON jobs (available_at) WHERE state = 'queued';
     CREATE INDEX IF NOT EXISTS jobs_expiring_leases
       ON jobs (lease_until, id) WHERE state = 'running';
 

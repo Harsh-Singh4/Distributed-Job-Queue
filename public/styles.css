@@ -67,6 +67,22 @@ small, .job-time, #queue-count, .empty { color: #475f5a; font-size: .875rem; }
 
 .upload-actions, .jobs-header, .job-actions { display: flex; align-items: center; gap: 12px; }
 .upload-actions { flex-wrap: wrap; }
+.priority-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  font-size: .9rem;
+  font-weight: 650;
+}
+.priority-control select {
+  font: inherit;
+  color: #233e3a;
+  background: #fff;
+  border: 1px solid #87a79b;
+  border-radius: 6px;
+  padding: 4px 8px;
+}
 .sizes {
   display: flex;
   flex-wrap: wrap;

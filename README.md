@@ -111,3 +111,30 @@ Use the [Stage 3 startup commands](#run-two-isolated-workers) to rebuild the wor
 4. After the lease expires, watch `worker-b` resume the 720p rendition from its fourth segment. Confirm the resulting MP4 plays through the joins. Restart `worker-a`.
 
 Run `npm.cmd run test:media` for the portrait, variable-frame-rate, and audio-sync fixtures. Run `npm.cmd run test:leases` to verify fenced checkpoint writes and assembly retries.
+
+## Stage 5 — Priority and aging
+
+Set **High**, **Normal**, or **Low** when uploading. All sizes from that upload inherit the selection. A free worker chooses the highest eligible band, then the oldest job in that band. Running encodes keep their slots.
+
+Every tenth successful claim gives the oldest overdue eligible task a turn. An empty poll leaves the dispatch count unchanged. When no eligible task has reached the wait threshold, the slot uses the ordinary priority order. The threshold defaults to five minutes of continuous runnable wait. Running time and retry backoff are excluded.
+
+Set `QUEUE_AGING_ENABLED=false` to compare strict priority, or change `QUEUE_OVERDUE_AFTER_MS` to adjust how long a job waits before it qualifies. The two workers use the same settings. Recreate both workers after changing those values.
+
+### Measure the queue
+
+Run `npm.cmd run test:priority` with PostgreSQL and storage available. It replays the same workload with aging disabled and enabled in an isolated database schema and prints per-band oldest runnable wait and p95 time to first claim. The test seeds the Low job six minutes in the past and uses simulated conversions.
+
+| After 11 claims | High p95 | Normal p95 | Low |
+| --- | ---: | ---: | --- |
+| Aging disabled | 49 ms | 16 ms | Still queued after about 360 s |
+| Aging enabled | 40 ms | 15 ms | Started on claim 10, after about 360 s |
+
+The [queue metrics endpoint](http://127.0.0.1:3000/queue/metrics) reports the live queue. A null p95 means the band has no claimed jobs in the data. A null oldest runnable wait means the band has no time-eligible queued work. Jobs expose enqueue, first claim, and finish timestamps. Each attempt records its dispatch number, whether aging selected it, and how many segments were saved when it was claimed.
+
+### Check priority and recovery
+
+1. Upload two long videos at Normal priority and wait for both workers to show **Encoding**.
+2. Upload a short video at Normal priority, then another at High priority. Check that the High job starts first once a worker is free.
+3. Use `npm.cmd run test:priority` to test a lost publication reply and a temporary storage failure. The worker confirms the committed output pointer after a lost reply, and storage retries reuse saved segments.
+
+The live disconnect test disconnected one worker after the first checkpoint of a three-segment job. The replacement started with that checkpoint already saved and encoded the two remaining segments. PostgreSQL rejected the expired claim's late checkpoint.

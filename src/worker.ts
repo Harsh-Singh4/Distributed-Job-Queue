@@ -4,7 +4,7 @@ import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { config, prepareStorage } from "./config.ts";
 import {
-  claimJob, db, finishJob, reapExpiredJobs, renewLease, type Claim, type JobOutcome,
+  claimJob, db, finishJob, priorities, reapExpiredJobs, renewLease, type Claim, type JobOutcome,
 } from "./db.ts";
 import { encode } from "./media.ts";
 import { checkpointRendition, finalizeRendition } from "./rendition.ts";
@@ -89,7 +89,10 @@ async function processJob(claim: Claim, requestedAt: number, fingerprint: string
   let encoded = "";
   let input = claim.input_path;
   let stage = "preparing";
-  console.log("Claimed " + claim.id + " attempt " + claim.attempt_count);
+  console.log(
+    "Claim " + claim.dispatch_number + " for " + claim.id + " attempt " + claim.attempt_count
+    + " (" + priorities[claim.priority] + (claim.aged_dispatch ? ", overdue" : "") + ")",
+  );
 
   try {
     let outcome: JobOutcome;
