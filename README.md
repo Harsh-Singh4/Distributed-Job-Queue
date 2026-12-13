@@ -264,9 +264,19 @@ npm.cmd test
 npm.cmd audit
 ```
 
-For the live API drills, set `QUEUE_DEMO_USERNAME` and `QUEUE_DEMO_PASSWORD` for a dedicated test account, or point `QUEUE_DEMO_SESSION_FILE` to a private file with a valid session cookie. Use `node scripts/Test-QueueLoad.mjs 360 16` for authenticated reads across both replicas. The local run completed 360 reads at concurrency 16 with a p95 of 310 ms. These results describe this workstation and workload. Docker Scout reported zero critical and seven high findings in the application image's Debian packages. Debian tracks the outstanding findings in Expat, Speex, and Perl. [Expat tracker](https://security-tracker.debian.org/tracker/source-package/expat) · [Speex tracker](https://security-tracker.debian.org/tracker/source-package/speex) · [Perl tracker](https://security-tracker.debian.org/tracker/source-package/perl)
+For the live API drills, set `QUEUE_DEMO_USERNAME` and `QUEUE_DEMO_PASSWORD` for a dedicated test account, or point `QUEUE_DEMO_SESSION_FILE` to a private file with a valid session cookie. Use `node scripts/Test-QueueLoad.mjs 360 16` for authenticated reads across both replicas. The final local run completed 360 reads at concurrency 16 across both replicas with a p95 of 388 ms. These results describe this workstation and workload. The failover drill resumed a 66-second 1080p upload after losing one API replica. The surviving replica accepted one idempotent submission and served partial-content downloads for its 360p and 720p renditions.
 
 The browser test requires Playwright and Microsoft Edge and pins the local certificate's public-key fingerprint for the test. Set `PLAYWRIGHT_MODULE` to the installed Playwright module if needed. Set `QUEUE_BROWSER_CREDENTIALS_FILE` to a private JSON file containing `username` and `password`, then pass an upload fixture larger than 8 MiB to `node scripts/Test-QueueBrowser.mjs`. The test verifies login, pause after the first part, resume, conversion, download, and logout. The API tests cover unauthenticated requests, cross-account isolation, cross-origin writes, upload size validation, shared sign-in limits, single-use setup codes, expired and revoked sessions, job quotas, and worker and storage failures.
+
+Docker Scout reported these critical and high findings in the tested images. The PostgreSQL findings were flagged in the Go standard library bundled in its startup helper, `gosu`. The application findings were in Debian's Expat, Speex, and Perl packages. [PostgreSQL image issue](https://github.com/docker-library/postgres/issues/1271) · [Expat tracker](https://security-tracker.debian.org/tracker/source-package/expat) · [Speex tracker](https://security-tracker.debian.org/tracker/source-package/speex) · [Perl tracker](https://security-tracker.debian.org/tracker/source-package/perl)
+
+| Image | Critical | High |
+| --- | ---: | ---: |
+| Queue API and workers | 0 | 7 |
+| PostgreSQL | 4 | 30 |
+| Redis | 1 | 10 |
+| SeaweedFS | 0 | 7 |
+| HAProxy | 0 | 0 |
 
 ### Back up and test recovery
 
