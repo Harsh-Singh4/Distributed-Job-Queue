@@ -35,7 +35,7 @@ The app runs on one machine. The TypeScript API saves the uploaded file and queu
 Use Node.js 22 or newer, Docker Desktop, and FFmpeg with `ffprobe`. On this workstation, `.env` points to the existing portable FFmpeg install and stores media under `D:\DistributedVideoQueue\stage2`. For another machine, copy `.env.example` to `.env` if you need to set custom binary or data paths.
 
 ```powershell
-docker compose up -d --wait db
+docker compose up -d --wait db storage
 npm.cmd ci
 npm.cmd run dev
 ```
@@ -50,3 +50,40 @@ Open [Video Queue](http://127.0.0.1:3000). The database listens on loopback port
 4. Select a file containing plain text with an `.mp4` extension. The upload should show a clear error without adding a job.
 
 Let active encodes finish before stopping the worker. A worker terminated mid-encode leaves its running job for the recovery work planned in Stage 3.
+
+## Stage 3 — Distributed workers and whole-file recovery
+
+New uploads and completed encodes use a private S3-compatible SeaweedFS bucket. PostgreSQL stores their object keys, current lease, and one record per attempt. Existing Stage 2 downloads remain available from their original local files.
+
+### Run two isolated workers
+
+Stop an older API or worker after its active conversions finish. Keep the existing PostgreSQL volume, then start the services from the project directory.
+
+```powershell
+docker compose up -d --wait db storage
+npm.cmd ci
+npm.cmd run db:setup
+docker compose --profile workers build worker-a
+docker compose --profile workers up -d --no-build worker-a worker-b
+npm.cmd run api
+```
+
+Open [Video Queue](http://127.0.0.1:3000). The two containers have separate filesystems and hostnames. Each can reach the same database and private bucket. For a single-machine run with a native worker, use `npm.cmd run dev` with the container workers stopped. A native worker can also process older jobs whose input paths still point to this workstation.
+
+Production or multi-machine workers use the same image with `DATABASE_URL`, `S3_ENDPOINT`, `S3_BUCKET`, and matching S3 credentials for services reachable on their private network. Set `QUEUE_LOCAL_JOBS=false` on machines without the legacy files.
+
+### Test worker failure
+
+1. Upload the long 1080p fixture and wait for the page to show **Encoding** and the worker name.
+2. Kill the owner while it is encoding. Replace `worker-a` in the next command with the displayed worker name before the colon.
+
+   ```powershell
+   docker compose --profile workers kill -s SIGKILL worker-a
+   ```
+
+3. The other worker claims the job after the lease expires and the retry delay passes. The attempt number increases and encoding starts from the beginning. Download the MP4 when it shows **Ready**.
+4. Bring the stopped worker back with `docker compose --profile workers start worker-a`.
+
+The default lease is 60 seconds, with renewal every 15 seconds. Transient failures and expired claims use bounded backoff and a three-attempt limit. **Retry** on a failed job grants a new attempt budget and keeps the earlier attempt history. The current lease is checked before PostgreSQL publishes an output.
+
+Run `npm.cmd run test:leases` with the database and bucket up. The test uses a temporary database schema to check concurrent claims, concurrent recovery, stale renewals and publication, lease expiry during a row-lock wait, and the attempt limit.

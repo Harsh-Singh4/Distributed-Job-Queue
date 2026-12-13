@@ -1,52 +1,164 @@
-import { rename, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { config, prepareStorage } from "./config.ts";
-import { claimJob, db, finishJob, type Job } from "./db.ts";
+import {
+  claimJob, db, finishJob, reapExpiredJobs, renewLease, type Claim, type JobOutcome,
+} from "./db.ts";
 import { encode } from "./media.ts";
+import { downloadObject, uploadObject } from "./storage.ts";
 
 let stopping = false;
 const stop = () => { stopping = true; };
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
 
-function encodingError(error: unknown, input: string, output: string) {
-  const stderr = (error as { stderr?: string }).stderr?.trim();
-  return stderr
-    ? stderr.replaceAll(input, "(uploaded video)").replaceAll(output, "(MP4 output)").slice(0, 450)
-    : "FFmpeg could not encode this video. Check the worker log for details.";
+function trackLease(claim: Claim, requestedAt: number) {
+  const lease = new AbortController();
+  const stopHeartbeat = new AbortController();
+  let timer: NodeJS.Timeout;
+
+  const setDeadline = (sentAt: number) => {
+    clearTimeout(timer);
+    // Count from the request, since network delay reduces the usable lease time.
+    const remaining = sentAt + config.leaseMs - performance.now() - 250;
+    if (remaining <= 0) {
+      lease.abort();
+    } else {
+      timer = setTimeout(() => lease.abort(), remaining);
+    }
+  };
+  setDeadline(requestedAt);
+
+  const heartbeat = (async () => {
+    while (!lease.signal.aborted) {
+      try {
+        await delay(config.heartbeatMs, undefined, { signal: stopHeartbeat.signal });
+      } catch {
+        break;
+      }
+      if (lease.signal.aborted) break;
+
+      const sentAt = performance.now();
+      try {
+        if (!(await renewLease(claim))) {
+          lease.abort();
+        } else if (!stopHeartbeat.signal.aborted && !lease.signal.aborted) {
+          setDeadline(sentAt);
+        }
+      } catch (error) {
+        // A failed heartbeat does not extend the last confirmed deadline.
+        console.error("Could not renew lease " + claim.id, error);
+      }
+    }
+  })();
+
+  return {
+    signal: lease.signal,
+    async close() {
+      stopHeartbeat.abort();
+      clearTimeout(timer);
+      await heartbeat;
+    },
+  };
 }
 
-async function processJob(job: Job) {
-  const temporary = join(config.paths.work, job.id + ".mp4");
-  const output = join(config.paths.outputs, job.id + ".mp4");
-  console.log("Encoding " + job.id);
+function outcomeForError(error: unknown, stage: string, input: string, output: string): JobOutcome {
+  const failure = error as { code?: string | number; stderr?: string };
+  const stderr = failure.stderr?.trim();
+  const encoderRejectedMedia =
+    stage === "encoding" && typeof failure.code === "number" && !/no space left|input\/output error/i.test(stderr ?? "");
+  return {
+    state: "failed",
+    retryable: !encoderRejectedMedia,
+    error: encoderRejectedMedia && stderr
+      ? stderr.replaceAll(input, "(uploaded video)").replaceAll(output, "(MP4 output)").slice(0, 450)
+      : "The worker could not finish " + stage + " the video.",
+  };
+}
+
+async function processJob(claim: Claim, requestedAt: number) {
+  const lease = trackLease(claim, requestedAt);
+  const { signal } = lease;
+  let directory: string | undefined;
+  let downloaded = "";
+  let encoded = "";
+  let input = claim.input_path;
+  let stage = "preparing";
+  console.log("Claimed " + claim.id + " attempt " + claim.attempt_count);
 
   try {
-    await encode(job.input_path, temporary);
-    await rename(temporary, output);
-  } catch (error) {
-    console.error("Encoding failed for " + job.id, error);
-    await rm(temporary, { force: true }).catch((cleanupError: unknown) => {
-      console.error("Could not clean up temporary output", cleanupError);
-    });
-    await finishJob(job.id, { state: "failed", error: encodingError(error, job.input_path, temporary) });
-    return;
-  }
+    let outcome: JobOutcome;
+    try {
+      signal.throwIfAborted();
+      directory = await mkdtemp(join(config.paths.work, claim.id + "-"));
+      downloaded = join(directory, "input");
+      encoded = join(directory, "output.mp4");
 
-  await finishJob(job.id, { state: "succeeded", output });
-  console.log("Completed " + job.id);
+      if (claim.storage_backend === "s3") {
+        stage = "downloading";
+        input = downloaded;
+        await downloadObject(claim.input_path, input, signal);
+      }
+
+      stage = "encoding";
+      await encode(input, encoded, signal);
+      signal.throwIfAborted();
+
+      stage = "publishing";
+      let output: string;
+      if (claim.storage_backend === "s3") {
+        output = "outputs/" + claim.id + "/" + claim.lease_token + ".mp4";
+        await uploadObject(output, encoded, "video/mp4", signal);
+      } else {
+        output = join(config.paths.outputs, claim.id + "-" + claim.lease_token + ".mp4");
+        await rename(encoded, output);
+      }
+      outcome = { state: "succeeded", output };
+    } catch (error) {
+      if (signal.aborted) {
+        console.log("Abandoned " + claim.id + " after losing its lease.");
+        return;
+      }
+      console.error("Job " + claim.id + " failed during " + stage, error);
+      outcome = outcomeForError(error, stage, input, encoded);
+    }
+
+    if (signal.aborted || !(await finishJob(claim, outcome))) {
+      console.log("Discarded result from an expired claim for " + claim.id);
+      return;
+    }
+    console.log("Recorded " + outcome.state + " for " + claim.id);
+  } finally {
+    await lease.close();
+    if (directory) {
+      try {
+        await Promise.all([rm(downloaded, { force: true }), rm(encoded, { force: true })]);
+        await rmdir(directory);
+      } catch (error) {
+        console.error("Could not clean up worker scratch space", error);
+      }
+    }
+  }
 }
 
 try {
   await prepareStorage();
-  console.log("Video worker started with one encoding slot.");
+  console.log(config.workerId + " started with one encoding slot.");
   while (!stopping) {
-    const job = await claimJob();
-    if (job) {
-      await processJob(job);
-    } else {
-      await delay(500);
+    try {
+      await reapExpiredJobs();
+      const requestedAt = performance.now();
+      const job = await claimJob();
+      if (job) {
+        await processJob(job, requestedAt);
+      } else {
+        await delay(500);
+      }
+    } catch (error) {
+      console.error("Worker queue operation failed", error);
+      await delay(1000);
     }
   }
 } finally {

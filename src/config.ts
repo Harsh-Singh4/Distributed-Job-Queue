@@ -1,23 +1,51 @@
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
+import { hostname } from "node:os";
 import { resolve } from "node:path";
 
 if (existsSync(".env")) {
   process.loadEnvFile(".env");
 }
 
+function positiveInteger(name: string, defaultValue: number) {
+  const value = Number(process.env[name] ?? defaultValue);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(name + " must be a positive integer.");
+  }
+  return value;
+}
+
 const root = resolve(process.env.DATA_DIR ?? ".data");
+const leaseMs = positiveInteger("QUEUE_LEASE_MS", 60_000);
+const heartbeatMs = positiveInteger("QUEUE_HEARTBEAT_MS", 15_000);
+
+if (heartbeatMs * 2 >= leaseMs) {
+  throw new Error("QUEUE_HEARTBEAT_MS must be less than half of QUEUE_LEASE_MS.");
+}
 
 export const config = {
-  port: Number(process.env.PORT ?? 3000),
+  port: positiveInteger("PORT", 3000),
   databaseUrl:
     process.env.DATABASE_URL ?? "postgresql://video_queue:video_queue@127.0.0.1:5433/video_queue",
   ffmpeg: process.env.FFMPEG_PATH ?? "ffmpeg",
   ffprobe: process.env.FFPROBE_PATH ?? "ffprobe",
   maxUploadBytes: 512 * 1024 * 1024,
+  workerId: process.env.WORKER_ID ?? hostname() + ":" + process.pid,
+  localJobs: process.env.QUEUE_LOCAL_JOBS !== "false",
+  leaseMs,
+  heartbeatMs,
+  maxAttempts: positiveInteger("QUEUE_MAX_ATTEMPTS", 3),
+  s3: {
+    endpoint: process.env.S3_ENDPOINT ?? "http://127.0.0.1:8333",
+    region: process.env.S3_REGION ?? "us-east-1",
+    bucket: process.env.S3_BUCKET ?? "video-queue",
+    credentials: {
+      accessKeyId: process.env.S3_ACCESS_KEY_ID ?? "video-queue",
+      secretAccessKey: process.env.S3_SECRET_ACCESS_KEY ?? "video-queue-local-secret",
+    },
+  },
   paths: {
     incoming: resolve(root, "incoming"),
-    inputs: resolve(root, "inputs"),
     work: resolve(root, "work"),
     outputs: resolve(root, "outputs"),
   },

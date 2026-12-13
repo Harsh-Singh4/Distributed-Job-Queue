@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler } from "express";
 import multer from "multer";
 import { config, prepareStorage } from "./config.ts";
-import { db, enqueue, findJob, publicJob, recentJobs } from "./db.ts";
+import { db, enqueue, findJob, publicJob, recentJobs, retryJob } from "./db.ts";
 import { InvalidVideo, probeVideo } from "./media.ts";
+import { readObject, uploadObject } from "./storage.ts";
 
 await prepareStorage();
 const app = express();
@@ -31,11 +32,11 @@ app.post("/jobs", upload.single("video"), async (request, response) => {
   }
 
   const id = randomUUID();
-  const inputPath = join(config.paths.inputs, id + ".upload");
+  const inputKey = "inputs/" + id;
   try {
     await probeVideo(file.path);
-    await rename(file.path, inputPath);
-    const job = await enqueue(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputPath);
+    await uploadObject(inputKey, file.path, "application/octet-stream", AbortSignal.timeout(120_000));
+    const job = await enqueue(id, file.originalname.trim().slice(0, 255) || "Uploaded video", inputKey);
     response.location("/jobs/" + id).status(202).json(publicJob(job));
   } finally {
     await rm(file.path, { force: true }).catch((error: unknown) => {
@@ -57,6 +58,21 @@ app.get("/jobs/:id", async (request, response) => {
   response.json(publicJob(job));
 });
 
+app.post("/jobs/:id/retry", async (request, response) => {
+  if (!idPattern.test(request.params.id)) {
+    response.status(404).json({ error: "Job not found." });
+    return;
+  }
+  const queued = await retryJob(request.params.id);
+  if (queued) {
+    response.location("/jobs/" + queued.id).status(202).json(publicJob(queued));
+  } else if (await findJob(request.params.id)) {
+    response.status(409).json({ error: "Only failed jobs can be queued again." });
+  } else {
+    response.status(404).json({ error: "Job not found." });
+  }
+});
+
 app.get("/jobs/:id/output", async (request, response, next) => {
   const job = idPattern.test(request.params.id) ? await findJob(request.params.id) : null;
   if (!job) {
@@ -68,9 +84,37 @@ app.get("/jobs/:id/output", async (request, response, next) => {
     return;
   }
 
-  response.download(job.output_path, "video-" + job.id.slice(0, 8) + ".mp4", (error) => {
-    if (error) next(error);
-  });
+  const filename = "video-" + job.id.slice(0, 8) + ".mp4";
+  if (job.storage_backend === "local") {
+    response.download(job.output_path, filename, (error) => {
+      if (error) next(error);
+    });
+    return;
+  }
+
+  const abort = new AbortController();
+  const disconnect = () => abort.abort();
+  response.once("close", disconnect);
+  try {
+    const object = await readObject(job.output_path, abort.signal, request.headers.range);
+    response.attachment(filename).set("Accept-Ranges", "bytes");
+    if (object.length !== undefined) response.set("Content-Length", String(object.length));
+    if (object.range) response.status(206).set("Content-Range", object.range);
+    if (request.method === "HEAD") {
+      object.body.destroy();
+      response.end();
+    } else {
+      await pipeline(object.body, response);
+    }
+  } catch (error) {
+    if ((error as { name?: string }).name === "InvalidRange" && !response.headersSent) {
+      response.status(416).json({ error: "This byte range is outside the video." });
+    } else if (!abort.signal.aborted) {
+      next(error);
+    }
+  } finally {
+    response.off("close", disconnect);
+  }
 });
 
 app.use(express.static(fileURLToPath(new URL("../public", import.meta.url))));

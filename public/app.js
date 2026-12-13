@@ -47,6 +47,24 @@ function setUploadMessage(message, isError = false) {
   uploadMessage.classList.toggle("error", isError);
 }
 
+jobList.addEventListener("click", async (event) => {
+  const button = event.target.closest("button.retry");
+  if (!button || button.disabled) return;
+
+  const id = button.closest(".job").dataset.id;
+  button.disabled = true;
+  try {
+    const response = await fetch("/jobs/" + id + "/retry", { method: "POST" });
+    const job = await response.json();
+    if (!response.ok) throw new Error(job.error ?? "Retry failed.");
+    setUploadMessage("Video queued again.");
+  } catch (error) {
+    setUploadMessage(error.message || "Retry failed.", true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function renderJobs(jobs) {
   const active = jobs.filter((job) => job.state === "queued" || job.state === "running").length;
   queueCount.textContent = active ? active + " active" : "";
@@ -59,19 +77,27 @@ function renderJobs(jobs) {
     const row = existing.get(job.id) ?? template.content.firstElementChild.cloneNode(true);
     row.dataset.id = job.id;
     existing.delete(job.id);
+    const meta = [dateFormat.format(new Date(job.createdAt))];
+    if (job.attemptCount > 0) meta.push("Attempt " + job.attemptCount);
+    if (job.workerId && job.state !== "queued") meta.push(job.workerId);
+    const details = meta.join(" · ");
+    if (row.querySelector(".job-time").textContent !== details) {
+      row.querySelector(".job-time").textContent = details;
+    }
+
     if (row.dataset.state !== job.state) {
       row.dataset.state = job.state;
       row.querySelector("h3").textContent = job.fileName;
-      row.querySelector(".job-time").textContent = dateFormat.format(new Date(job.createdAt));
       const status = row.querySelector(".status");
       status.dataset.state = job.state;
       status.textContent = labels[job.state];
       const error = row.querySelector(".job-error");
       error.textContent = job.error ?? "";
-      error.hidden = !job.error;
+      error.hidden = !job.error || job.state === "running";
       const download = row.querySelector(".download");
       if (job.downloadUrl) download.href = job.downloadUrl;
       download.hidden = !job.downloadUrl;
+      row.querySelector(".retry").hidden = job.state !== "failed";
     }
     if (row !== position) jobList.insertBefore(row, position);
     position = row.nextElementSibling;

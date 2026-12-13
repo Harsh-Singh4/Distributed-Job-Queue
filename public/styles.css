@@ -107,6 +107,8 @@ button:disabled { opacity: .6; cursor: default; }
 .status[data-state="failed"] { color: #8a302a; background: #faeae7; }
 .download { color: #145e55; text-decoration: none; font-size: .875rem; padding: 5px 9px; }
 .download:hover { background: #edf6f1; }
+.retry { background: #fff; color: #145e55; padding: 5px 9px; font-size: .875rem; }
+.retry:hover:not(:disabled) { background: #edf6f1; }
 
 @media (max-width: 560px) {
   main { padding: 24px 14px; }

@@ -29,7 +29,7 @@ export async function probeVideo(input: string) {
   }
 }
 
-export async function encode(input: string, output: string) {
+export async function encode(input: string, output: string, signal?: AbortSignal) {
   await exec(config.ffmpeg, [
     "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n",
     ...inputOptions, "-i", input,
@@ -37,5 +37,5 @@ export async function encode(input: string, output: string) {
     "-vf", String.raw`scale=-2:min(720\,trunc(ih/2)*2)`,
     "-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-movflags", "+faststart", output,
-  ], { windowsHide: true });
+  ], { windowsHide: true, signal });
 }

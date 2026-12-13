@@ -1,0 +1,54 @@
+import { createReadStream, createWriteStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { GetObjectCommand, HeadBucketCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { config } from "./config.ts";
+
+const { bucket, ...clientConfig } = config.s3;
+const client = new S3Client({
+  ...clientConfig,
+  forcePathStyle: true,
+  requestChecksumCalculation: "WHEN_REQUIRED",
+  responseChecksumValidation: "WHEN_REQUIRED",
+  maxAttempts: 1,
+});
+
+export async function checkBucket() {
+  await client.send(new HeadBucketCommand({ Bucket: bucket }), {
+    abortSignal: AbortSignal.timeout(10_000),
+  });
+}
+
+export async function uploadObject(key: string, path: string, contentType: string, signal?: AbortSignal) {
+  const size = (await stat(path)).size;
+  const body = createReadStream(path);
+  try {
+    await client.send(new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      Body: body,
+      ContentLength: size,
+      ContentType: contentType,
+    }), { abortSignal: signal });
+  } finally {
+    body.destroy();
+  }
+}
+
+export async function readObject(key: string, signal?: AbortSignal, range?: string) {
+  const result = await client.send(new GetObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    Range: range,
+  }), { abortSignal: signal });
+  if (!(result.Body instanceof Readable)) {
+    throw new Error("The object store returned no readable body.");
+  }
+  return { body: result.Body, length: result.ContentLength, range: result.ContentRange };
+}
+
+export async function downloadObject(key: string, path: string, signal: AbortSignal) {
+  const { body } = await readObject(key, signal);
+  await pipeline(body, createWriteStream(path, { flags: "wx" }), { signal });
+}

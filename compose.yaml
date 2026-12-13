@@ -1,4 +1,26 @@
 name: distributed-video-queue
+
+x-worker: &worker
+  build: .
+  image: distributed-video-queue-worker:local
+  init: true
+  profiles: ["workers"]
+  depends_on:
+    db:
+      condition: service_healthy
+    storage:
+      condition: service_started
+  environment:
+    DATABASE_URL: postgresql://video_queue:video_queue@db:5432/video_queue
+    S3_ENDPOINT: http://storage:8333
+    S3_BUCKET: ${S3_BUCKET:-video-queue}
+    S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-video-queue}
+    S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-video-queue-local-secret}
+    QUEUE_LOCAL_JOBS: "false"
+    QUEUE_LEASE_MS: ${QUEUE_LEASE_MS:-60000}
+    QUEUE_HEARTBEAT_MS: ${QUEUE_HEARTBEAT_MS:-15000}
+    QUEUE_MAX_ATTEMPTS: ${QUEUE_MAX_ATTEMPTS:-3}
+
 services:
   db:
     image: postgres:17-alpine
@@ -15,5 +37,27 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  storage:
+    # SeaweedFS 4.56, pinned to the tested image.
+    image: chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-video-queue}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-video-queue-local-secret}
+      S3_BUCKET: ${S3_BUCKET:-video-queue}
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - object-data:/data
+
+  worker-a:
+    <<: *worker
+    hostname: worker-a
+
+  worker-b:
+    <<: *worker
+    hostname: worker-b
+
 volumes:
   db-data:
+  object-data:

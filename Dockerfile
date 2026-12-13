@@ -1,0 +1,13 @@
+FROM mwader/static-ffmpeg:7.1.1 AS media
+FROM node:22-bookworm-slim
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY --from=media /ffmpeg /ffprobe /usr/local/bin/
+COPY src/ ./src/
+COPY tsconfig.json ./
+
+ENV DATA_DIR=/tmp/video-queue
+USER node
+CMD ["node", "--import", "tsx", "src/worker.ts"]
