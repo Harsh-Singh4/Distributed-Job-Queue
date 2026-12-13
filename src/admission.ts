@@ -51,7 +51,7 @@ async function browserClient(request: Request) {
 }
 
 function peerIp(request: Request) {
-  return "ip:" + request.socket.remoteAddress;
+  return "ip:" + (request.ip ?? request.socket.remoteAddress);
 }
 
 // Redis checks all applicable buckets before spending any tokens.

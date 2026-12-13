@@ -1,9 +1,56 @@
 name: distributed-video-queue
 
-x-worker: &worker
+x-runtime: &runtime
   build: .
-  image: distributed-video-queue-worker:local
+  image: distributed-video-queue:local
   init: true
+
+x-storage-env: &storage-env
+  DATABASE_URL: postgresql://video_queue:video_queue@db:5432/video_queue
+  S3_ENDPOINT: http://storage:8333
+  S3_BUCKET: ${S3_BUCKET:-video-queue}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-video-queue}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-video-queue-local-secret}
+
+x-api-env: &api-env
+  <<: *storage-env
+  PORT: "3000"
+  API_BIND_HOST: "0.0.0.0"
+  API_PUBLIC_PORT: ${QUEUE_PUBLIC_PORT:-3000}
+  API_TRUSTED_PROXY: ${QUEUE_PROXY_SUBNET:-172.30.42.0/28}
+  API_LEGACY_OUTPUT_DIR: /legacy-outputs
+  REDIS_URL: redis://redis:6379
+  S3_UPLOAD_ENDPOINT: ${S3_UPLOAD_ENDPOINT:-http://127.0.0.1:8333}
+  QUEUE_RATE_NAMESPACE: ${QUEUE_RATE_NAMESPACE:-distributed-video-queue}
+  QUEUE_SUBMISSION_BURST: ${QUEUE_SUBMISSION_BURST:-6}
+  QUEUE_SUBMISSIONS_PER_MINUTE: ${QUEUE_SUBMISSIONS_PER_MINUTE:-6}
+  QUEUE_CLIENT_ACTIVE_JOBS: ${QUEUE_CLIENT_ACTIVE_JOBS:-8}
+  QUEUE_CLIENT_ACTIVE_BYTES: ${QUEUE_CLIENT_ACTIVE_BYTES:-2147483648}
+
+x-api: &api
+  <<: *runtime
+  profiles: ["api"]
+  command: ["node", "--import", "tsx", "src/api.ts"]
+  stop_grace_period: 1m
+  depends_on:
+    api-setup:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+  networks: [default, api-edge]
+  volumes:
+    - type: bind
+      source: "${DATA_DIR:-./.data}/outputs"
+      target: /legacy-outputs
+      read_only: true
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+    interval: 3s
+    timeout: 2s
+    retries: 5
+
+x-worker: &worker
+  <<: *runtime
   profiles: ["workers"]
   depends_on:
     db:
@@ -11,11 +58,7 @@ x-worker: &worker
     storage:
       condition: service_started
   environment:
-    DATABASE_URL: postgresql://video_queue:video_queue@db:5432/video_queue
-    S3_ENDPOINT: http://storage:8333
-    S3_BUCKET: ${S3_BUCKET:-video-queue}
-    S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-video-queue}
-    S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-video-queue-local-secret}
+    <<: *storage-env
     QUEUE_LOCAL_JOBS: "false"
     QUEUE_LEASE_MS: ${QUEUE_LEASE_MS:-60000}
     QUEUE_HEARTBEAT_MS: ${QUEUE_HEARTBEAT_MS:-15000}
@@ -66,6 +109,44 @@ services:
     volumes:
       - object-data:/data
 
+  api-setup:
+    <<: *runtime
+    profiles: ["api"]
+    command: ["node", "--import", "tsx", "src/setup.ts"]
+    environment:
+      <<: *api-env
+    depends_on:
+      db:
+        condition: service_healthy
+      storage:
+        condition: service_started
+
+  api-a:
+    <<: *api
+    environment:
+      <<: *api-env
+      API_INSTANCE: api-a
+
+  api-b:
+    <<: *api
+    environment:
+      <<: *api-env
+      API_INSTANCE: api-b
+
+  gateway:
+    image: haproxy:3.0-alpine
+    profiles: ["api"]
+    ports:
+      - "127.0.0.1:${QUEUE_PUBLIC_PORT:-3000}:8080"
+    networks: [api-edge]
+    volumes:
+      - ./deploy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/readyz"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
   worker-a:
     <<: *worker
     hostname: worker-a
@@ -73,6 +154,12 @@ services:
   worker-b:
     <<: *worker
     hostname: worker-b
+
+networks:
+  api-edge:
+    ipam:
+      config:
+        - subnet: ${QUEUE_PROXY_SUBNET:-172.30.42.0/28}
 
 volumes:
   redis-data:

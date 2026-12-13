@@ -6,6 +6,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY --from=media /ffmpeg /ffprobe /usr/local/bin/
 COPY src/ ./src/
+COPY public/ ./public/
 COPY tsconfig.json ./
 
 ENV DATA_DIR=/tmp/video-queue

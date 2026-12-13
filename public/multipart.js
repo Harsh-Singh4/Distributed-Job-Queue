@@ -1,6 +1,9 @@
 async function uploadJson(url, options) {
   const response = await fetch(url, options);
   if (response.status === 204) return;
+  if (!response.headers.get("Content-Type")?.includes("application/json") && [502, 503, 504].includes(response.status)) {
+    throw new Error("The queue API is temporarily unavailable. Resume to continue.");
+  }
   const data = await response.json();
   if (!response.ok) {
     const wait = response.headers.get("Retry-After");

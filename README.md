@@ -188,3 +188,26 @@ PostgreSQL caps each client at eight queued or running renditions and 2 GiB of a
 Configure the limits with `QUEUE_SUBMISSION_BURST`, `QUEUE_SUBMISSIONS_PER_MINUTE`, `QUEUE_CLIENT_ACTIVE_JOBS`, and `QUEUE_CLIENT_ACTIVE_BYTES`. API processes for the same queue use the same PostgreSQL database, `REDIS_URL`, and `QUEUE_RATE_NAMESPACE`.
 
 Run `node --import tsx --test test/admission.test.ts` to repeat the burst across two API processes. The previous release accepted all ten requests from one client. The shared limiter accepted six and returned 429 for four, while a second client on the same IP could still submit. The test also races byte reservations and job submissions with smaller quota limits to check that concurrent requests stay within budget.
+
+### Run two API replicas behind HAProxy
+
+Stop the standalone `npm.cmd run api` process before binding HAProxy to the same port. From the project folder, run these commands in PowerShell.
+
+```powershell
+docker compose --profile api build api-a
+docker compose --profile api --profile workers up -d --no-build --wait
+```
+
+Open the [Video Queue](http://127.0.0.1:3000). HAProxy is the browser entry point and sends requests to healthy replicas in round-robin order. Each replica checks PostgreSQL at `/readyz`; `/livez` reports whether its HTTP process responds. HAProxy overwrites forwarded client headers and Express trusts the dedicated proxy network. The proxy retries connection failures when the request has yet to be sent. [HAProxy configuration manual](https://docs.haproxy.org/3.0/configuration.html) · [Express proxy trust](https://expressjs.com/en/guide/behind-proxies/)
+
+Both replicas read the same PostgreSQL upload sessions and Redis limits, and both use the private SeaweedFS bucket. A replica's temporary validation files are local scratch space. Existing Stage 2 outputs are available through a read-only mount of `DATA_DIR/outputs`. To keep the standalone API open while trying HAProxy, set `QUEUE_PUBLIC_PORT` to another port before starting Compose. The API setup service applies the corresponding bucket CORS origins. Set `QUEUE_DEMO_URL` to that URL if you run the demo on an alternate port.
+
+The demo saves the first part of an upload, stops the replica that opened the session, and completes both conversions through the survivor. It repeats the completion request, checks the original job IDs, downloads a byte range from each MP4, and starts the stopped replica again.
+
+```powershell
+node scripts/Test-ApiFailover.mjs 'D:/DistributedVideoQueue/fixtures/stage5-66s-1080p.mp4'
+```
+
+In the single-API baseline, stopping the process left the next upload request unable to connect. In the live failover run, `api-b` stopped after the first 8 MiB part. `api-a` found the saved part, queued both output sizes once, and served both downloads with `api-b` still down. HAProxy routed requests to both replicas after restart.
+
+This setup covers losing one API process. HAProxy, PostgreSQL, Redis, and SeaweedFS each run as one instance.

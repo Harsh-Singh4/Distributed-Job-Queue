@@ -32,7 +32,7 @@ export async function checkBucket() {
 
 export async function configureUploadCors() {
   const ruleId = "video-queue-upload";
-  const origins = ["http://127.0.0.1:" + config.port, "http://localhost:" + config.port];
+  const origins = ["http://127.0.0.1:" + config.api.publicPort, "http://localhost:" + config.api.publicPort];
   let rules: CORSRule[] = [];
   const options = { abortSignal: AbortSignal.timeout(10_000) };
   try {

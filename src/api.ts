@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, win32 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import express, { type ErrorRequestHandler, type Response } from "express";
@@ -20,6 +21,33 @@ import {
 await prepareStorage();
 const app = express();
 app.disable("x-powered-by");
+if (config.api.trustedProxy) app.set("trust proxy", config.api.trustedProxy);
+app.use((_request, response, next) => {
+  response.set("X-Queue-Replica", config.api.instance);
+  next();
+});
+
+let draining = false;
+let databaseProbe: Promise<boolean> | undefined;
+
+app.get("/livez", (_request, response) => {
+  response.set("Cache-Control", "no-store").json({ status: "alive" });
+});
+
+app.get("/readyz", async (_request, response) => {
+  if (!draining) {
+    // Share the in-flight probe so slow database connections cannot pile up.
+    databaseProbe ??= db.query("SELECT 1 FROM queue_scheduler WHERE id = 1")
+      .then((result) => result.rowCount === 1, () => false)
+      .finally(() => { databaseProbe = undefined; });
+    const ready = await Promise.race([databaseProbe, delay(750, false, { ref: false })]);
+    if (ready && !draining) {
+      response.set("Cache-Control", "no-store").json({ status: "ready" });
+      return;
+    }
+  }
+  response.set("Cache-Control", "no-store").status(503).json({ status: "unavailable" });
+});
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 const upload = multer({
@@ -262,7 +290,9 @@ app.get("/jobs/:id/output", async (request, response, next) => {
 
   const filename = "video-" + job.id.slice(0, 8) + (job.upload_id ? "-" + job.target_height + "p" : "") + ".mp4";
   if (job.storage_backend === "local") {
-    response.download(job.output_path, filename, (error) => {
+    const storedName = win32.basename(basename(job.output_path));
+    const path = config.api.legacyOutputDir ? join(config.api.legacyOutputDir, storedName) : job.output_path;
+    response.download(path, filename, (error) => {
       if (error) next(error);
     });
     return;
@@ -345,8 +375,8 @@ const handleError: ErrorRequestHandler = (error: unknown, _request, response, ne
 
 app.use(handleError);
 
-const server = app.listen(config.port, "127.0.0.1", () => {
-  console.log("Video queue listening on http://127.0.0.1:" + config.port);
+const server = app.listen(config.port, config.api.bindHost, () => {
+  console.log("Video queue " + config.api.instance + " listening on " + config.api.bindHost + ":" + config.port);
 });
 
 const uploadCleanup = setInterval(() => {
@@ -354,6 +384,7 @@ const uploadCleanup = setInterval(() => {
 }, 15 * 60_000).unref();
 
 function stop() {
+  draining = true;
   clearInterval(uploadCleanup);
   server.close(() => {
     closeAdmission();

@@ -15,6 +15,7 @@ function integerSetting(name: string, defaultValue: number, minimum = 1) {
   return value;
 }
 
+const port = integerSetting("PORT", 3000);
 const root = resolve(process.env.DATA_DIR ?? ".data");
 const leaseMs = integerSetting("QUEUE_LEASE_MS", 60_000);
 const heartbeatMs = integerSetting("QUEUE_HEARTBEAT_MS", 15_000);
@@ -24,7 +25,14 @@ if (heartbeatMs * 2 >= leaseMs) {
 }
 
 export const config = {
-  port: integerSetting("PORT", 3000),
+  port,
+  api: {
+    bindHost: process.env.API_BIND_HOST ?? "127.0.0.1",
+    publicPort: integerSetting("API_PUBLIC_PORT", port),
+    instance: process.env.API_INSTANCE ?? "standalone",
+    trustedProxy: process.env.API_TRUSTED_PROXY,
+    legacyOutputDir: process.env.API_LEGACY_OUTPUT_DIR,
+  },
   databaseUrl:
     process.env.DATABASE_URL ?? "postgresql://video_queue:video_queue@127.0.0.1:5433/video_queue",
   ffmpeg: process.env.FFMPEG_PATH ?? "ffmpeg",
