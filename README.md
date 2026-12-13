@@ -211,3 +211,28 @@ node scripts/Test-ApiFailover.mjs 'D:/DistributedVideoQueue/fixtures/stage5-66s-
 In the single-API baseline, stopping the process left the next upload request unable to connect. In the live failover run, `api-b` stopped after the first 8 MiB part. `api-a` found the saved part, queued both output sizes once, and served both downloads with `api-b` still down. HAProxy routed requests to both replicas after restart.
 
 This setup covers losing one API process. HAProxy, PostgreSQL, Redis, and SeaweedFS each run as one instance.
+
+### Bound storage retries
+
+Safe object-store operations get up to three attempts with capped exponential backoff and jitter. Metadata attempts default to ten seconds with a 30-second budget. File transfers default to 60 seconds per attempt and two minutes in total. A download restarts from a fresh temporary file, then publishes that file only after the transfer succeeds. Worker lease cancellation stops both the current transfer and any scheduled retry.
+
+The API leaves multipart create and complete at one attempt per request. It checks the object after an uncertain completion and uses the saved upload session on resume. Source and output PUT retries use the same immutable bytes and object key. Incomplete HTTP downloads can be requested again using a range. Storage errors use dependency responses, and invalid uploads return HTTP 422. Workers requeue transient failures with jitter and retain committed segments. Missing storage objects and invalid media can fail without spending the rest of the retry budget.
+
+Use `S3_REQUEST_TIMEOUT_MS`, `S3_TRANSFER_TIMEOUT_MS`, and `S3_TRANSFER_BUDGET_MS` to tune the deadlines. The worker's separate job attempt budget still defaults to three attempts per phase.
+
+### Keep worker slots available
+
+Every FFmpeg command has a ten-minute watchdog, and each worker attempt has a 30-minute deadline by default. A timed-out child is killed and reaped before the slot is used again. If the lease is valid, the worker records a retryable failure and keeps the checkpoints already committed.
+
+Each Compose worker gets a default limit of three CPUs, 1.5 GiB of memory, 192 processes or threads, and 1 GiB of temporary conversion space. The scratch limit uses a Linux tmpfs mount. Cached source videos use a separate disk directory with their existing byte limit. Tune the worker limits through `WORKER_CPUS`, `WORKER_MEMORY_LIMIT`, `WORKER_SCRATCH_SIZE`, `FFMPEG_TIMEOUT_MS`, and `WORKER_ATTEMPT_TIMEOUT_MS`. Native workers use the timeouts and inherit their host's resource controls. [Docker resource limits](https://docs.docker.com/engine/containers/resource_constraints/) · [Docker tmpfs mounts](https://docs.docker.com/engine/storage/tmpfs/)
+
+Run the regression tests and, with the Compose queue idle, the live resilience drill.
+
+```powershell
+node --import tsx --test test/resilience.test.ts
+node scripts/Test-WorkerResilience.mjs 'D:/DistributedVideoQueue/fixtures/short-1080p-av-sync.mp4'
+```
+
+The live drill pauses the normal workers, runs a disposable worker behind a fault-injecting storage proxy, and restores both workers when it finishes. In the drill, three HTTP 503 responses exhausted one storage request budget and the next job attempt produced a playable output. The eight-second watchdog killed a child that ignored graceful termination, and the same worker processed the next job and recovered the interrupted conversion. A separate scratch-limit check returned `ENOSPC` on an oversized write.
+
+The automated tests cover stalled reads, truncated downloads, cancellation, permanent storage errors, and hard termination. The resilience tests run on both Windows and the Linux worker image.

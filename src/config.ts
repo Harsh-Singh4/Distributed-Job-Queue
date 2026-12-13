@@ -37,6 +37,13 @@ export const config = {
     process.env.DATABASE_URL ?? "postgresql://video_queue:video_queue@127.0.0.1:5433/video_queue",
   ffmpeg: process.env.FFMPEG_PATH ?? "ffmpeg",
   ffprobe: process.env.FFPROBE_PATH ?? "ffprobe",
+  ffmpegTimeoutMs: integerSetting("FFMPEG_TIMEOUT_MS", 600_000),
+  attemptTimeoutMs: integerSetting("WORKER_ATTEMPT_TIMEOUT_MS", 30 * 60_000),
+  storage: {
+    requestTimeoutMs: integerSetting("S3_REQUEST_TIMEOUT_MS", 10_000),
+    transferTimeoutMs: integerSetting("S3_TRANSFER_TIMEOUT_MS", 60_000),
+    transferBudgetMs: integerSetting("S3_TRANSFER_BUDGET_MS", 120_000),
+  },
   maxUploadBytes: 512 * 1024 * 1024,
   workerId: process.env.WORKER_ID ?? hostname() + ":" + process.pid,
   localJobs: process.env.QUEUE_LOCAL_JOBS !== "false",

@@ -9,6 +9,7 @@ COPY src/ ./src/
 COPY public/ ./public/
 COPY tsconfig.json ./
 
+RUN install -d -o node -g node /var/cache/video-queue /tmp/video-queue
 ENV DATA_DIR=/tmp/video-queue
 USER node
 CMD ["node", "--import", "tsx", "src/worker.ts"]

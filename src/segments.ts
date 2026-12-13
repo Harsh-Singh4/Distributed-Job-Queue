@@ -1,10 +1,8 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { config } from "./config.ts";
-import { ffmpeg, ffprobe, h264, mediaInput, probeVideo, scaleVideo } from "./media.ts";
+import { ffmpeg, ffprobe, h264, mediaInput, probeVideo, runMediaTool, scaleVideo } from "./media.ts";
 
 export type SegmentPlan = {
   profile: "cfr-h264-v1";
@@ -70,7 +68,7 @@ function framesInSegment(plan: SegmentPlan, index: number) {
 }
 
 export async function encoderFingerprint() {
-  const { stdout } = await promisify(execFile)(config.ffmpeg, ["-version"], { timeout: 5000, windowsHide: true });
+  const { stdout } = await runMediaTool(config.ffmpeg, ["-version"], "FFmpeg version check", 5000);
   return createHash("sha256").update(stdout.replaceAll("\r", "")).digest("hex");
 }
 

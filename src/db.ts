@@ -227,7 +227,7 @@ export async function reapExpiredJobs() {
     ), released AS (
       UPDATE jobs
       SET state = CASE WHEN attempt_count < $1 THEN 'queued' ELSE 'failed' END,
-          available_at = clock_timestamp() + LEAST(30, attempt_count * 2) * interval '1 second',
+          available_at = clock_timestamp() + LEAST(30, attempt_count * 2) * (0.75 + random() * 0.25) * interval '1 second',
           finished_at = CASE WHEN attempt_count >= $1 THEN clock_timestamp() END,
           last_error = 'The worker lease expired before conversion finished.',
           lease_token = NULL, lease_until = NULL
@@ -259,7 +259,7 @@ export async function finishJob(claim: Claim, outcome: JobOutcome) {
     ), settled AS (
       UPDATE jobs
       SET state = CASE WHEN $5::boolean AND attempt_count < $6 THEN 'queued' ELSE $3 END,
-          available_at = clock_timestamp() + LEAST(30, attempt_count * 2) * interval '1 second',
+          available_at = clock_timestamp() + LEAST(30, attempt_count * 2) * (0.75 + random() * 0.25) * interval '1 second',
           finished_at = CASE WHEN NOT ($5::boolean AND attempt_count < $6) THEN clock_timestamp() END,
           output_path = $4, last_error = $7, lease_token = NULL, lease_until = NULL
       FROM locked WHERE jobs.id = locked.id AND locked.lease_until > clock_timestamp()

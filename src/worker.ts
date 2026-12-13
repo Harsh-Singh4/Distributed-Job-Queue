@@ -6,11 +6,12 @@ import { config, prepareStorage } from "./config.ts";
 import {
   claimJob, db, finishJob, priorities, reapExpiredJobs, renewLease, type Claim, type JobOutcome,
 } from "./db.ts";
-import { encode } from "./media.ts";
+import { encode, MediaTimeout, rejectedMedia } from "./media.ts";
 import { checkpointRendition, finalizeRendition } from "./rendition.ts";
 import { encoderFingerprint, InvalidSegment } from "./segments.ts";
 import { openSourceCache } from "./source-cache.ts";
 import { downloadObject, uploadObject } from "./storage.ts";
+import { StorageFailure } from "./storage-retry.ts";
 
 let stopping = false;
 const stop = () => { stopping = true; };
@@ -71,8 +72,12 @@ function outcomeForError(error: unknown, stage: string, input: string, output: s
   const failure = error as { code?: string | number; stderr?: string };
   const stderr = failure.stderr?.trim();
   if (error instanceof InvalidSegment) return { state: "failed", retryable: false, error: error.message };
-  const encoderRejectedMedia =
-    stage === "encoding" && typeof failure.code === "number" && !/no space left|input\/output error/i.test(stderr ?? "");
+  if (error instanceof MediaTimeout) return { state: "failed", retryable: true, error: error.message };
+  if (error instanceof StorageFailure) return { state: "failed", retryable: error.retryable, error: error.message };
+  if (failure.code === "ENOSPC" || failure.code === "EDQUOT" || /no space left|disk quota exceeded/i.test(stderr ?? "")) {
+    return { state: "failed", retryable: true, error: "The worker ran out of conversion scratch space." };
+  }
+  const encoderRejectedMedia = (stage === "encoding" || stage === "checkpointing") && rejectedMedia(error);
   return {
     state: "failed",
     retryable: !encoderRejectedMedia,
@@ -89,7 +94,8 @@ const sourceCache = await openSourceCache(config.sourceCache.directory, config.s
 
 async function processJob(claim: Claim, requestedAt: number, fingerprint: string) {
   const lease = trackLease(claim, requestedAt);
-  const { signal } = lease;
+  const attemptDeadline = AbortSignal.timeout(config.attemptTimeoutMs);
+  const signal = AbortSignal.any([lease.signal, attemptDeadline]);
   let directory: string | undefined;
   let downloaded = "";
   let encoded = "";
@@ -142,17 +148,19 @@ async function processJob(claim: Claim, requestedAt: number, fingerprint: string
         output = join(config.paths.outputs, claim.id + "-" + claim.lease_token + ".mp4");
         await rename(encoded, output);
       }
+      signal.throwIfAborted();
       outcome = { state: "succeeded", output };
     } catch (error) {
-      if (signal.aborted) {
+      if (lease.signal.aborted) {
         console.log("Abandoned " + claim.id + " after losing its lease.");
         return;
       }
       console.error("Job " + claim.id + " failed during " + stage, error);
-      outcome = outcomeForError(error, stage, input, encoded);
+      const reason = attemptDeadline.aborted ? new MediaTimeout("The conversion attempt", config.attemptTimeoutMs) : error;
+      outcome = outcomeForError(reason, stage, input, encoded);
     }
 
-    if (signal.aborted || !(await finishJob(claim, outcome))) {
+    if (lease.signal.aborted || !(await finishJob(claim, outcome))) {
       console.log("Discarded result from an expired claim for " + claim.id);
       return;
     }

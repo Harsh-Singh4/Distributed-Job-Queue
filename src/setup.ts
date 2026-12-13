@@ -1,19 +1,10 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { db } from "./db.ts";
 import { prepareStorage } from "./config.ts";
 import { checkBucket, configureUploadCors } from "./storage.ts";
 
 try {
   await prepareStorage();
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await checkBucket();
-      break;
-    } catch (error) {
-      if (attempt === 5) throw error;
-      await delay(1000);
-    }
-  }
+  await checkBucket();
 
   await configureUploadCors();
   await db.query(`

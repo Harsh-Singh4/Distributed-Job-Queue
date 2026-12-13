@@ -10,9 +10,10 @@ import { closeAdmission, createBrowserClient, isAdmissionUnavailable, limitMutat
 import { config, prepareStorage } from "./config.ts";
 import { db, enqueueRenditions, findJob, findSubmission, priorities, publicJob, queueMetrics, recentJobs, retryJob, type Job } from "./db.ts";
 import { parseOutputSettings, prepareVideo, uploadFileName } from "./intake.ts";
-import { fileSha256, InvalidVideo } from "./media.ts";
+import { fileSha256, InvalidVideo, MediaTimeout } from "./media.ts";
 import { checkClientCapacity, QuotaExceeded, withClientQuota } from "./quota.ts";
 import { deleteObject, downloadObject, readObject, uploadObject } from "./storage.ts";
+import { StorageFailure } from "./storage-retry.ts";
 import {
   assembleUpload, confirmedUploadParts, findUploadSession, multipartKey, multipartSubmissionKey, openMultipartUpload,
   partCount, partSize, purgeExpiredUploads, registerUpload, rejectUpload, signPart, UploadProblem,
@@ -299,10 +300,12 @@ app.get("/jobs/:id/output", async (request, response, next) => {
   }
 
   const abort = new AbortController();
+  const deadline = AbortSignal.timeout(config.storage.transferBudgetMs);
+  const transfer = AbortSignal.any([abort.signal, deadline]);
   const disconnect = () => abort.abort();
   response.once("close", disconnect);
   try {
-    const object = await readObject(job.output_path, abort.signal, request.headers.range);
+    const object = await readObject(job.output_path, transfer, request.headers.range);
     response.attachment(filename).set("Accept-Ranges", "bytes");
     if (object.length !== undefined) response.set("Content-Length", String(object.length));
     if (object.range) response.status(206).set("Content-Range", object.range);
@@ -310,13 +313,13 @@ app.get("/jobs/:id/output", async (request, response, next) => {
       object.body.destroy();
       response.end();
     } else {
-      await pipeline(object.body, response);
+      await pipeline(object.body, response, { signal: transfer });
     }
   } catch (error) {
     if ((error as { name?: string }).name === "InvalidRange" && !response.headersSent) {
       response.status(416).json({ error: "This byte range is outside the video." });
     } else if (!abort.signal.aborted) {
-      next(error);
+      next(deadline.aborted ? new StorageFailure("stream the output", error, true, 1) : error);
     }
   } finally {
     response.off("close", disconnect);
@@ -348,6 +351,15 @@ const handleError: ErrorRequestHandler = (error: unknown, _request, response, ne
   }
   if ((error as { type?: string }).type === "entity.too.large") {
     response.status(413).json({ error: "The upload settings are too large." });
+    return;
+  }
+  if (error instanceof StorageFailure) {
+    if (error.retryable) response.set("Retry-After", "2");
+    response.status(error.retryable ? 503 : 502).json({ error: error.message });
+    return;
+  }
+  if (error instanceof MediaTimeout) {
+    response.status(503).json({ error: error.message });
     return;
   }
   if (error instanceof InvalidVideo) {

@@ -9,6 +9,42 @@ export const mediaInput = ["-protocol_whitelist", "file,pipe", "-format_whitelis
 
 export class InvalidVideo extends Error {}
 
+export function rejectedMedia(error: unknown) {
+  const failure = error as { code?: number | string; stderr?: string };
+  return typeof failure?.code === "number"
+    && !/input\/output error|cannot allocate memory|resource temporarily unavailable|permission denied|no space left|disk quota exceeded/i.test(failure.stderr ?? "");
+}
+
+export class MediaTimeout extends Error {
+  constructor(tool: string, limitMs: number) {
+    super(tool + " exceeded its runtime limit of " + Math.ceil(limitMs / 1000) + " seconds.");
+  }
+}
+
+export async function runMediaTool(
+  executable: string, args: string[], tool: string, timeoutMs: number, signal?: AbortSignal, maxBuffer = 1024 * 1024,
+) {
+  signal?.throwIfAborted();
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const processSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const result = exec(executable, args, { killSignal: "SIGKILL", windowsHide: true, maxBuffer });
+  // Kill directly and await execFile's close callback before reusing scratch space.
+  const kill = () => { result.child.kill("SIGKILL"); };
+  processSignal.addEventListener("abort", kill, { once: true });
+  if (processSignal.aborted) kill();
+  try {
+    const output = await result;
+    processSignal.throwIfAborted();
+    return output;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (deadline.aborted) throw new MediaTimeout(tool, timeoutMs);
+    throw error;
+  } finally {
+    processSignal.removeEventListener("abort", kill);
+  }
+}
+
 export async function fileSha256(path: string, signal?: AbortSignal) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
@@ -25,16 +61,17 @@ type VideoStream = {
 };
 
 export async function ffprobe(args: string[], signal?: AbortSignal) {
-  const { stdout } = await exec(config.ffprobe, ["-v", "error", ...args], {
-    timeout: 15_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, signal,
-  });
+  const { stdout } = await runMediaTool(
+    config.ffprobe, ["-v", "error", ...args], "FFprobe", 15_000, signal, 8 * 1024 * 1024,
+  );
   return stdout;
 }
 
 export async function ffmpeg(args: string[], signal?: AbortSignal) {
-  await exec(config.ffmpeg, ["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n", ...args], {
-    windowsHide: true, signal,
-  });
+  await runMediaTool(
+    config.ffmpeg, ["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-n", ...args],
+    "FFmpeg", config.ffmpegTimeoutMs, signal,
+  );
 }
 
 export async function probeVideo(input: string) {
@@ -46,7 +83,7 @@ export async function probeVideo(input: string) {
       "-of", "json", input,
     ]);
   } catch (error) {
-    if (typeof (error as NodeJS.ErrnoException).code === "string") throw error;
+    if (!rejectedMedia(error)) throw error;
     throw new InvalidVideo("This file could not be read as an MP4, MOV, WebM, or MKV video.");
   }
 
